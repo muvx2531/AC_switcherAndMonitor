@@ -54,4 +54,13 @@ so the CT phase correction is 20x smaller. Which one is right would need a refer
 this accuracy is not critical, so no reference-meter check is required. The fast readings are the
 new baseline; `ACQ_FAST 0` stays available if a comparison is ever wanted.
 
-Not done yet: tester app full run on 0.10.1, 24 h soak.
+## Tester app full run 2026-12-05 (same board, report `0281B4376489_20261205-175946`)
+
+Production tester with `--release 0.10.1` (new option; default stays 0.9.0), full run: ST-LINK
+flash of the local `releases/0.10.1`, relay test, cold power cycle without the jumper, visual
+check, 90 s soak. **PASS, no fails, no warnings.** Relay OFF/ON on all four channels OK
+(OFF 0.6–3.0 V, ON 229.8–230.0 V), `ct_load` found the load on CH1 (572 mA -> 13 mA when OFF),
+AC 229.6–230.1 V at 50.038 Hz, CT 572 mA / P 65.8 W / PF 0.50, battery 6678 mV, watchdog gap
+201 ms, soak 45/45 polls with no restart.
+
+Not done yet: 24 h soak.
