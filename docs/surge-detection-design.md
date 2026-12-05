@@ -1,4 +1,4 @@
-# Surge detection: design (อนุมัติ D1–D6 แล้ว 2026-12-05)
+# Surge detection: design (อนุมัติ D1–D7 แล้ว 2026-12-05)
 
 สถานะ: **design อนุมัติแล้ว** (2026-12-05) · ยังไม่มี code · เริ่มที่ phase S1
 อ้างอิง: `F:\SmartSwitch\SURGE_DETECTION_SPEC.md` (spec ต้นแบบ ใช้เป็นไอเดีย ไม่ใช่ข้อกำหนด),
@@ -50,7 +50,7 @@ R205/R206 10 Ω + C209 1 nF C0G คร่อม INP–INN, source impedance = RS
 - line ที่ **OFF** ยังวัด VAClineX–N ของสายโหลดอยู่ → เห็น surge ฝั่งโหลด แต่ไม่เห็นฝั่งไฟเข้า
   (spec บอกว่า line ที่ OFF วัดไม่ได้ ซึ่งถูกเพียงครึ่งเดียว)
 - ถ้าทุก line OFF → มองไม่เห็น surge ฝั่งไฟเข้าเลย (บันทึกเป็นช่วง "blind")
-- มองไม่เห็น L–PE / N–PE (AMC วัด L–N เท่านั้น)
+- มองไม่เห็น L–PE / N–PE (AMC วัด L–N เท่านั้น) และไม่มี MOV ไป PE เลย (PE_chassi ที่ P104 ไม่ได้ต่อกับอะไร) → common mode ดูข้อ 5.2
 - บอร์ดที่ไม่มี AMC3330 (`amc_fitted = 0`, เช่น board 1) หรือ rail +3.3V_AMC ปิด (ใช้แบต) → feature ปิด
 
 ---
@@ -140,6 +140,7 @@ sampling 480 cycles → ใช้กับ RMS, PQ, THD, P/PF, energy, waveform
 |---|---|
 | `switching` | เริ่มภายใน **50 ms** หลัง Control เขียน PCA9536 สำเร็จ (ใช้กับทุก line ตาม FR-10) |
 | `surge` | นอกเหนือจากนั้น |
+| `cm_suspect` | หลักฐานทางอ้อมว่าเป็น common mode (ข้อ 5.2) ไม่นับเข้า MOV stress |
 
 เพิ่ม**ที่มา** (origin) จากข้อ 1.4 ซึ่ง spec ไม่มี:
 | Origin | เงื่อนไข | MOV ที่รับภาระ |
@@ -179,6 +180,36 @@ MOV บัดกรีติดบอร์ด ดังนั้น MOV stress 
 - แค่แจ้งเตือน **ไม่ไปยุ่งกับรีเลย์**
 - ข้อจำกัด: TMOV20RP275E มี thermal fuse ในตัว ถ้า fuse ขาด MOV จะหลุดออกจากวงจรโดยไม่มีสัญญาณ
   บอร์ดตรวจไม่ได้ (ต้องแก้ hardware ถ้าอยากรู้ ถือเป็นเรื่องของบอร์ด rev ถัดไป)
+
+### 5.2 Common mode: `cm_suspect` (D7, อนุมัติ 2026-12-05)
+
+ฟ้าผ่ามักเป็น **common mode (CM)**: L และ N ขึ้นพร้อมกันเทียบ PE ส่วน AMC3330 วัด L−N จึงแทบไม่เห็น
+และ MOV ทั้ง 5 ตัวคร่อม L–N จึงไม่รับ CM ด้วย แรงไปตกที่ฉนวนระหว่างฝั่ง AC กับฝั่ง 24 V แทน
+(barrier ของ AMC3330, รีเลย์ coil–contact 5 kV, creepage บน PCB, PSU 24 V)
+
+ผลต่อการออกแบบ:
+- **MOV stress / `board_wear` ยังถูก**: CM ไม่ผ่าน MOV ของเรา จึงนับเฉพาะ DM ตามเดิม
+- CM จริงไม่ล้วน: L/N impedance ไม่เท่ากันทำให้มี DM ส่วนหนึ่ง (mode conversion) → เห็นเป็น surge Level ต่ำ ทั้งที่เหตุการณ์จริงใหญ่กว่า
+- CM ที่ชันเกิน CMTI ของ AMC3330 อาจทำให้ output กระโดดเป็นค่าขยะ → อาจถูกนับเป็น DM ปลอม
+
+firmware วัด CM ตรง ๆ ไม่ได้ จึงเพิ่ม event type **`cm_suspect`** จากหลักฐานทางอ้อม
+(**ไม่นับเข้า MOV stress / `board_wear`**, เกณฑ์ทั้งหมดเป็นค่าเริ่มต้นที่ต้องจูนใน S4):
+
+| หลักฐาน | เหตุผล |
+|---|---|
+| spike เกิด **พร้อมกันทั้งบน line ที่ ON และ line ที่ OFF** | DM จากไฟเข้าไปไม่ถึง line ที่ OFF (รีเลย์เปิด) ส่วน DM ฝั่งโหลดเกิดทีละ line ถ้าเห็นทั้งสองแบบพร้อมกันจึงน่าจะเป็น CM coupling หรือ AMC ถูกรบกวน |
+| **CT spike** (fast stream, rail หรือ step ใหญ่) โดยไม่มี spike แรงดันที่สอดคล้องกัน | กระแส CM ไหลลงดินผ่าน Y-cap ใน PSU ของโหลด CT ที่คล้องสาย L เส้นเดียวจะเห็น ต้องวัดก่อนว่าวงจร CT ตอบสนองพัลส์ระดับ µs ได้แค่ไหน |
+| **DIAG_Sx** ของ AMC กระพริบ หรือ fail-safe output | AMC ถูกรบกวนเกิน CMTI |
+| อาการข้างเคียงในหน้าต่างเดียวกัน: I2C recovery, ETH link/PHY error | หลักฐานประกอบเท่านั้น ใช้ตัดสินเดี่ยว ๆ ไม่ได้ |
+
+event ที่เข้าข้อ 1 หรือข้อ 3 จะถูกบันทึกเป็น `cm_suspect` **แทน** `surge` (กัน DM ปลอมไปเพิ่ม MOV stress)
+เก็บ peak/t_over ดิบไว้เหมือน event อื่น เพื่อจัดประเภทใหม่ย้อนหลังได้ถ้าเกณฑ์เปลี่ยน
+
+**ฮาร์ดแวร์รุ่นถัดไป (บันทึกไว้, ไม่ใช่งาน firmware):** เพิ่ม AMC3330 ตัวที่ 5 วัด **N–PE**
+(divider แบบเดียวกัน) เพื่อวัดขนาด CM ได้ตรง ๆ ควรพิจารณาเพิ่มอุปกรณ์ป้องกัน L–PE / N–PE
+(MOV + GDT แบบ "3+1") และปิด open item A6 (EGND → PE) ด้วย ดู
+`SmartSwitch_DesignDoc/05_Verification/01_Open_Items.md` · ระดับตู้: การป้องกัน CM หลักคือ SPD Type 2
+(L–PE, N–PE) ในตู้ ต้องระบุในคู่มือติดตั้ง
 
 ---
 
@@ -260,7 +291,7 @@ Migration ต้องทำใน storage task **หลังบูต** (state
 | S1 | Acquisition fast stream + decimate (TIM8, 15 cycles), พฤติกรรมเดิมต้องไม่เปลี่ยน | เทียบ RMS/THD/P/f กับ 0.9.x, ทดสอบ DMA stop, FOTA upload ระหว่างวัด |
 | S2 | Surge detector + guard + classification + RAM counters + API/web | 24 h ไม่มี false trigger · ฉีด sample ปลอมผ่าน debug hook · ปิด/เปิดพัดลม 70 W ด้วยสวิตช์ของมันเอง (ต้องได้ `load_side`) · ถอด/เสียบ AMC rail (ต้องไม่มี event) |
 | S3 | Storage: surge บน chip 2 (counters A/B + event ring), chip 1 layout v2 + migration, rate limit, remote event | ไฟดับ/WDT reset/STFORMAT/FOTA แล้ว counter ต้องอยู่ครบ · migrate จากบอร์ด 0.9.0 + ตัดไฟระหว่าง migrate |
-| S4 | ปรับ Level จากข้อมูลจริง | ถ้ามี surge generator: 1 kV / 2 kV 1.2/50 µs L–N |
+| S4 | ปรับ Level และเกณฑ์ `cm_suspect` จากข้อมูลจริง | ถ้ามี surge generator: 1 kV / 2 kV 1.2/50 µs L–N และ L/N–PE (common mode) · วัดการตอบสนองของ CT ต่อพัลส์ |
 
 ---
 
@@ -280,9 +311,11 @@ Migration ต้องทำใน storage task **หลังบูต** (state
 4. ❌ **D4 Relay timing** ตัดออก (2026-12-05) ใช้ contact check เดิม (ข้อ 6)
 5. ✅ **D5 Counter reset** (2026-12-05): **ไม่มี reset เลย** MOV บัดกรีติดบอร์ด ถึงเกณฑ์ = เปลี่ยนทั้งบอร์ด (ข้อ 7)
 6. ✅ **D6 Remote** (อนุมัติ 2026-12-05): event `SURGE` + `SURGE_WEAR` และ `acq.surge` ใน status ให้ RPi เก็บประวัติของ site ไว้ต่อเนื่องแม้บอร์ดจะถูกเปลี่ยน (อัปเดต remote-link-protocol.md ใน S3 แล้วแจ้งทีม RPi)
+7. ✅ **D7 Common mode** (อนุมัติ 2026-12-05): event type `cm_suspect` จากหลักฐานทางอ้อม (ON+OFF line พร้อมกัน, CT spike, DIAG) ทำใน S2 จูนใน S4 ไม่นับเข้า MOV stress (ข้อ 5.2) · ฮาร์ดแวร์รุ่นถัดไป: เพิ่ม AMC3330 วัด N–PE
 
 ## 11. เอกสารอื่นที่ต้องอัปเดตตาม
 - `SmartSwitch_DesignDoc/02_Hardware_Blocks/05_AC_Voltage_AMC3330.md`: divider ยังเป็น 6 × 499k + 7.5k (ต้องเป็น 4 × 499k + 4.99k ตาม schematic) และเพิ่ม τ ของ input filter
 - `docs/phase3-acquisition.md`, `docs/architecture/tasks/acquisition.md`: TIM8, sampling time, decimation
 - `docs/web-status-api.md`, `docs/remote-link-protocol.md`: field และ event ใหม่
+- `SmartSwitch_DesignDoc/05_Verification/01_Open_Items.md`: ข้อเสนอฮาร์ดแวร์รุ่นถัดไป AMC3330 วัด N–PE + ป้องกัน L/N–PE (ข้อ 5.2)
 - `SURGE_DETECTION_SPEC.md`: เลิกใช้หรือทำเครื่องหมายว่า superseded โดยเอกสารนี้
