@@ -35,7 +35,6 @@
 #define ADC_EXTSEL_T8_TRGO 14U
 #define FAST_HALF_SEQ    160U                           /* 1.25 ms = 8 decimated samples */
 #define FAST_WORDS       (2U * FAST_HALF_SEQ * RANKS)
-#define RAIL_SPAN        (ADC_HIGH_RAIL - ADC_LOW_RAIL - 2U)   /* (v - LOW - 1) > SPAN: at a rail */
 #endif
 
 /* Nominal scaling (VREF+ = 3.000 V). cal_version 0 = not calibrated. */
@@ -132,7 +131,14 @@ static void hwStart(void)
   ADC1->SQR1 = ADC2->SQR1 = (RANKS - 1U) << ADC_SQR1_L_Pos;
   ADC1->SQR2 = ADC2->SQR2 = 0U;
   ADC1->SQR3 = (10U << 0) | (0U << 5) | (4U << 10) | (8U << 15) | (6U << 20);
+#if ACQ_FAST
+  /* rank 5 of ADC2 repeats N1 (low impedance) instead of VBAT: converting the ~36 kOhm VBAT
+   * divider 128,000 times a second loads it (sample-cap charge, ~2 % low). VBAT is read
+   * by ADC3, slowly, in finishWindow(). */
+  ADC2->SQR3 = (12U << 0) | (3U << 5) | (5U << 10) | (9U << 15) | (12U << 20);
+#else
   ADC2->SQR3 = (12U << 0) | (3U << 5) | (5U << 10) | (9U << 15) | (13U << 20);
+#endif
 #if ACQ_FAST
   ADC1->CR2 = ADC_CR2_EXTEN_0 | (ADC_EXTSEL_T8_TRGO << ADC_CR2_EXTSEL_Pos);  /* master: TIM8 TRGO rising */
 #else
@@ -148,6 +154,13 @@ static void hwStart(void)
   DMA2_Stream0->CR = 0U;
   DMA2_Stream0->PAR = (uint32_t)&ADC123_COMMON->CDR;
 #if ACQ_FAST
+  __HAL_RCC_ADC3_CLK_ENABLE();
+  ADC3->CR2 = 0U;
+  ADC3->CR1 = 0U;
+  ADC3->SMPR1 = 7U << ((13U - 10U) * 3U);         /* IN13 (PC3, VBAT): 480 cycles */
+  ADC3->SQR1 = 0U;                                 /* one conversion */
+  ADC3->SQR3 = 13U;
+  ADC3->CR2 = ADC_CR2_ADON;
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;   /* DWT cycle counter for the ISR cost */
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
   slowPos = 0U;
@@ -189,39 +202,38 @@ static void hwStart(void)
 
 #if ACQ_FAST
 /* Average every ACQ_DECIM fast sequences of one DMA half into one 6.4 kHz sample in buf.
- * Packed words are summed in two groups of 10 (10 x 4095 fits 16 bits, no carry between
- * the ADC1/ADC2 halves). Rails are checked on every fast sample so OUT_OF_RANGE keeps
- * its 0.9.x meaning. Returns true when a 64-sample half of buf is complete.
- * Built with -O2 even in the -O0 Debug build: it runs ~800 times per second. */
-#define DECIM_GROUP (ACQ_DECIM / 2U)
+ * Packed words (ADC2 << 16 | ADC1) are summed in two groups of 10 (10 x 4095 fits 16 bits,
+ * no carry between the halves). Rails are checked on every fast sample with the Cortex-M4
+ * saturating SIMD subtract (non-zero half = above HIGH or below LOW), so OUT_OF_RANGE keeps
+ * its 0.9.x meaning; rank 5 checks only the CT half. Returns true when a 64-sample half of
+ * buf is complete. Built with -O2 even in the -O0 Debug build: it runs 800 times per second.
+ * The half being read is not the one the DMA is writing, so plain reads are safe. */
+#define RAIL_HI  ((uint32_t)ADC_HIGH_RAIL - 1U) * 0x00010001U   /* > 4086: high rail */
+#define RAIL_LO  ((uint32_t)ADC_LOW_RAIL + 1U) * 0x00010001U    /* < 9: low rail */
+#define SUM10(sfx)   for (unsigned int s = 0; s < ACQ_DECIM / 2U; s++, q += RANKS) {     uint32_t w0 = q[0], w1 = q[1], w2 = q[2], w3 = q[3], w4 = q[4];     s0##sfx += w0; s1##sfx += w1; s2##sfx += w2; s3##sfx += w3; s4##sfx += w4;     r0 |= __UQSUB16(w0, RAIL_HI) | __UQSUB16(RAIL_LO, w0);     r1 |= __UQSUB16(w1, RAIL_HI) | __UQSUB16(RAIL_LO, w1);     r2 |= __UQSUB16(w2, RAIL_HI) | __UQSUB16(RAIL_LO, w2);     r3 |= __UQSUB16(w3, RAIL_HI) | __UQSUB16(RAIL_LO, w3);     r4 |= __UQSUB16(w4, RAIL_HI) | __UQSUB16(RAIL_LO, w4);   }
+static inline uint32_t avgPacked(uint32_t x, uint32_t y)
+{
+  uint32_t lo = (x & 0xFFFFU) + (y & 0xFFFFU), hi = (x >> 16) + (y >> 16);
+  return (((hi + ACQ_DECIM / 2U) / ACQ_DECIM) << 16) | ((lo + ACQ_DECIM / 2U) / ACQ_DECIM);
+}
 __attribute__((optimize("O2")))
 static bool decimate(const volatile uint32_t *p)
 {
+  const uint32_t *q = (const uint32_t *)p;
   bool halfDone = false;
-  uint32_t rail = 0U;
+  uint32_t r0 = 0U, r1 = 0U, r2 = 0U, r3 = 0U, r4 = 0U;
   for (unsigned int g = 0; g < FAST_HALF_SEQ / ACQ_DECIM; g++) {
-    uint32_t a[RANKS] = { 0 }, b[RANKS] = { 0 };
-    for (unsigned int s = 0; s < ACQ_DECIM; s++, p += RANKS) {
-      uint32_t *acc = s < DECIM_GROUP ? a : b;
-      for (unsigned int r = 0; r < ACQ_AC_CHANNELS; r++) {
-        uint32_t w = p[r];
-        acc[r] += w;
-        if (((w & 0xFFFFU) - (ADC_LOW_RAIL + 1U)) > RAIL_SPAN || ((w >> 16) - (ADC_LOW_RAIL + 1U)) > RAIL_SPAN)
-          rail |= 1U << r;
-      }
-      uint32_t w = p[4];
-      acc[4] += w;
-      if (((w & 0xFFFFU) - (ADC_LOW_RAIL + 1U)) > RAIL_SPAN) rail |= 1U << 4;   /* CT only, not VBAT */
-    }
+    uint32_t s0a = 0U, s1a = 0U, s2a = 0U, s3a = 0U, s4a = 0U;
+    uint32_t s0b = 0U, s1b = 0U, s2b = 0U, s3b = 0U, s4b = 0U;
+    SUM10(a)
+    SUM10(b)
     volatile uint32_t *o = &buf[slowPos * RANKS];
-    for (unsigned int r = 0; r < RANKS; r++) {
-      uint32_t lo = (a[r] & 0xFFFFU) + (b[r] & 0xFFFFU), hi = (a[r] >> 16) + (b[r] >> 16);
-      o[r] = (((hi + ACQ_DECIM / 2U) / ACQ_DECIM) << 16) | ((lo + ACQ_DECIM / 2U) / ACQ_DECIM);
-    }
+    o[0] = avgPacked(s0a, s0b); o[1] = avgPacked(s1a, s1b); o[2] = avgPacked(s2a, s2b);
+    o[3] = avgPacked(s3a, s3b); o[4] = avgPacked(s4a, s4b);
     if (++slowPos == HALF_SAMPLES) halfDone = true;
     else if (slowPos == 2U * HALF_SAMPLES) { slowPos = 0U; halfDone = true; }
   }
-  railBits |= rail;
+  railBits |= (r0 ? 1U : 0U) | (r1 ? 2U : 0U) | (r2 ? 4U : 0U) | (r3 ? 8U : 0U) | ((r4 & 0xFFFFU) ? 16U : 0U);
   return halfDone;
 }
 #endif
@@ -252,6 +264,25 @@ void DMA2_Stream0_IRQHandler(void)
   if (task != NULL) vTaskNotifyGiveFromISR(task, &woken);
   portYIELD_FROM_ISR(woken);
 }
+
+#if ACQ_FAST
+/* VBAT on ADC3, software-started (ADC3 is independent of the ADC1/ADC2 dual mode).
+ * n conversions of 23.4 us each; bounded wait. Returns the sum, 0 if the ADC does not answer. */
+static uint32_t vbatRead(uint32_t n)
+{
+  uint32_t sum = 0U;
+  for (uint32_t i = 0; i < n; i++) {
+    ADC3->SR = 0U;
+    ADC3->CR2 |= ADC_CR2_SWSTART;
+    unsigned int k = 0;
+    while (!(ADC3->SR & ADC_SR_EOC) && k < 20000U) k++;
+    if (k >= 20000U) return 0U;
+    sum += ADC3->DR & 0xFFFU;
+  }
+  return sum;
+}
+#define VBAT_READS 16U
+#endif
 
 /* ---- processing ---------------------------------------------------------- */
 
@@ -346,9 +377,14 @@ static void finishWindow(uint32_t nextIdx)
   snapTick[ACQ_AC_CHANNELS] = now;
 
   /* Same formula as the bring-up estimate: 3000 mV x (49.9k + 49.9k + 56k) / 56k / 4095. */
-  s.vbat.raw = (uint16_t)((win.vbatSum + n / 2U) / n);
-  s.vbat.value = (int32_t)(((uint64_t)win.vbatSum * 3000U * 1558U + (uint64_t)n * 4095U * 560U / 2U) /
-      ((uint64_t)n * 4095U * 560U));
+#if ACQ_FAST
+  uint32_t vbSum = vbatRead(VBAT_READS), vbN = VBAT_READS;
+#else
+  uint32_t vbSum = win.vbatSum, vbN = n;
+#endif
+  s.vbat.raw = (uint16_t)((vbSum + vbN / 2U) / vbN);
+  s.vbat.value = (int32_t)(((uint64_t)vbSum * 3000U * 1558U + (uint64_t)vbN * 4095U * 560U / 2U) /
+      ((uint64_t)vbN * 4095U * 560U));
   s.vbat.validity = (s.vbat.raw <= ADC_LOW_RAIL || s.vbat.raw >= ADC_HIGH_RAIL) ? ACQ_OUT_OF_RANGE : ACQ_VALID;
   snapTick[ACQ_AC_CHANNELS + 1U] = now;
 

@@ -12,7 +12,8 @@ section 2 (D1). S1 changes only how samples are taken; everything after the 6.4 
 | Sampling time | 480 cycles | **15 cycles** (27 cycles/rank, 5 ranks = 6.43 us) |
 | DMA | DMA2 Stream0 -> `buf` (2 x 64 samples) | DMA2 Stream0 -> `fastBuf` (2 x 160 sequences, 6.4 KB SRAM), interrupt ~800/s |
 | 6.4 kHz samples | straight from the ADC | DMA interrupt `decimate()` averages 20 sequences -> `buf`, task notified per 64-sample half (100/s as before) |
-| OUT_OF_RANGE | rail on any sample | rail checked on every **fast** sample (`railBits`), CT only on rank 5 (not VBAT) |
+| OUT_OF_RANGE | rail on any sample | rail checked on every **fast** sample (`railBits`, Cortex-M4 `UQSUB16`), CT only on rank 5 |
+| VBAT (PC3) | ADC2 rank 5, mean of 6400 samples | **ADC3**, 16 software-started conversions of 480 cycles once per second; ADC2 rank 5 repeats N1 (converting the ~36 kOhm divider at 128 kHz read it 2 % low) |
 | CT phase correction | rank delay 492 cycles | `ACQ_RANK_CYCLES` 27 |
 | Harmonics, P | DFT bins | bins divided by the boxcar gain sin(pi k/128) / (20 sin(pi k/2560)) (h25: 0.938) |
 | `synced` tolerance | 0.02 Hz | 0.03 Hz (TIM8 ARR step 0.04 Hz at 50 Hz) |
@@ -24,23 +25,29 @@ Serial log once a minute: `ACQ: fast isr avg .. max .. cyc, .. calls/min, load .
 
 Build: Debug, text 253,424 / data 15,128 / bss 178,412 (fits; `fastBuf` 0x1900 B).
 
-## Bench test (not done yet)
+## Bench test 2026-12-05 (lot board MAC 02:81:B4:37:64:89, AMC3330, 230 V AC, 70 W fan, via FOTA)
 
-Needs a board with AMC3330, 230 V AC on the lines, the 70 W fan on one channel, and the same
-board measured first with 0.9.0 (baseline) and then with S1. Read-only except the tester's relay
-test (OFF energizes a coil: owner's OK first).
+Averages of 30–40 polls (2 s) per run. "0.9.0" = the board before the change; "slow" = this branch
+built with `ACQ_FAST 0` (0.10.99), installed between two fast runs (A/B on the same board, minutes apart).
 
-| Check | Pass |
-|---|---|
-| Line V, 4 channels, 60 s average | within ±0.2 V of 0.9.0 |
-| Frequency, `synced` | same value, `synced` true most windows |
-| V THD, harmonics | within ±0.1 % (absolute) |
-| P, PF with the fan | P within ±1 %, PF within ±0.01 |
-| CT mA | within ±2 % |
-| VBAT mV | within ±1 % (risk: 15-cycle sampling of the ~37 kOhm divider) |
-| `acq.restarts`, `missed_halves` | no increase over 10 min, also during a FOTA upload |
-| ISR load (serial) | < 10 %, max cycles < 1.25 ms (210,000 cycles) |
-| Tester app full run | PASS as with 0.9.0 |
+| Value | 0.9.0 | slow (ACQ_FAST 0) | fast 0.10.1 | Result |
+|---|---|---|---|---|
+| V1 / V2 / V3 / V4 | 229.66 / 229.82 / 230.06 / 229.82 | 229.68 / 229.81 / 230.08 / 229.83 | 229.61 / 229.86 / 230.10 / 229.87 | ✅ within 0.05 V |
+| f, synced | 49.981, 100 % | 49.961, 100 % | 49.959, 100 % | ✅ |
+| V THD % | 0.49 | 0.49 | 0.43 | ✅ −0.06 |
+| CT mA | 581.9 | 582.1 | 579.6 | ✅ −0.4 % |
+| S VA | 133.6 | 133.7 | 133.1 | ✅ |
+| VBAT mV | 6729 | 6730 | 6732 | ✅ (0.10.0 with VBAT on ADC2: 6592, −2 %) |
+| **P W** | 66.8 | 65.6 | 67.3 | ⚠️ **+2.5 %** vs slow |
+| **PF** | 0.500 | 0.491 | 0.505 | ⚠️ **+0.014** |
+| **I THD %** | 159.0 | 162.5 | 155.0 | ⚠️ **−7.5 points** |
+| `acq.restarts` | 0 | 0 | 0 (also during a FOTA upload) | ✅ |
+| DMA interrupt (serial) | — | — | avg 15,400 / max 17,300 cycles, 48,000 calls/min, **load 7.3 %** (0.10.0 without SIMD: 9.5 %) | ✅ max 0.1 ms of the 1.25 ms budget |
 
-Fallbacks if a check fails: VBAT/CT inaccurate -> longer sampling on rank 5 pair only, or 28 cycles
-everywhere with ACQ_DECIM 16; THD drift -> check sync error first.
+P, PF and I THD differ systematically between slow and fast on the same board and load (V, I rms
+and S agree). The fan current is very distorted (I THD ~160 %). Likely causes, not yet proven:
+the fast stream averages 20 samples (less aliasing of current harmonics above 3.2 kHz into
+h2–h25 than 0.9.x), and the CT is now sampled 5 us after the reference line instead of 94 us,
+so the CT phase correction is 20x smaller. **Which one is right needs a reference power meter.**
+
+Not done yet: tester app full run on 0.10.1, 24 h soak, reference P/PF/THD check.
