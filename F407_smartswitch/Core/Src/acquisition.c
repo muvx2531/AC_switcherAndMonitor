@@ -29,6 +29,14 @@
 #define ADC_HIGH_RAIL    4087U
 #define TIM3_ARR         (84000000U / SAMPLE_HZ - 1U)   /* APB1 timer clock 84 MHz */
 #define ADC_EXTSEL_T3_TRGO 8U
+#if ACQ_FAST
+#define TIM8_HZ          168000000U                     /* APB2 timer clock */
+#define TIM8_ARR         (TIM8_HZ / (SAMPLE_HZ * ACQ_DECIM) - 1U)   /* 1311: ~128 kHz */
+#define ADC_EXTSEL_T8_TRGO 14U
+#define FAST_HALF_SEQ    160U                           /* 1.25 ms = 8 decimated samples */
+#define FAST_WORDS       (2U * FAST_HALF_SEQ * RANKS)
+#define RAIL_SPAN        (ADC_HIGH_RAIL - ADC_LOW_RAIL - 2U)   /* (v - LOW - 1) > SPAN: at a rail */
+#endif
 
 /* Nominal scaling (VREF+ = 3.000 V). cal_version 0 = not calibrated. */
 #define VOLT_PER_COUNT   (3.0f / 4096.0f)
@@ -36,8 +44,15 @@
 #define CT_MA_PER_COUNT  7.33f
 #define FAILSAFE_COUNTS  (-2730)                             /* (P-N) < -2.0 V: AMC fail-safe */
 
-/* DMA target: plain SRAM (.bss), never CCM. One word = ADC2 << 16 | ADC1. */
+/* 6.4 kHz samples, one word = ADC2 << 16 | ADC1. ACQ_FAST 0: DMA target (plain SRAM,
+ * never CCM). ACQ_FAST 1: written by the DMA interrupt from fastBuf (the DMA target). */
 static volatile uint32_t buf[BUF_WORDS] __attribute__((aligned(4)));
+#if ACQ_FAST
+static volatile uint32_t fastBuf[FAST_WORDS] __attribute__((aligned(4)));
+static uint32_t slowPos;                 /* next sample slot in buf, 0 .. 2 x HALF_SAMPLES - 1 */
+static volatile uint32_t railBits;       /* bit ch: line P/N hit a rail, bit 4: CT (ISR -> task) */
+static volatile uint32_t isrCycMax, isrCycSum, isrCalls;   /* DMA interrupt cost (DWT cycles) */
+#endif
 
 static TaskHandle_t task;
 static StaticTask_t tcb;
@@ -75,6 +90,9 @@ static float windowFs = (float)SAMPLE_HZ;
 static void hwStop(void)
 {
   TIM3->CR1 &= ~TIM_CR1_CEN;
+#if ACQ_FAST
+  TIM8->CR1 &= ~TIM_CR1_CEN;
+#endif
   DMA2_Stream0->CR &= ~DMA_SxCR_EN;
   for (unsigned int i = 0; i < 10000U && (DMA2_Stream0->CR & DMA_SxCR_EN); i++) { }
   ADC1->CR2 &= ~ADC_CR2_ADON;
@@ -89,6 +107,9 @@ static void hwStart(void)
   __HAL_RCC_ADC1_CLK_ENABLE();
   __HAL_RCC_ADC2_CLK_ENABLE();
   __HAL_RCC_TIM3_CLK_ENABLE();
+#if ACQ_FAST
+  __HAL_RCC_TIM8_CLK_ENABLE();
+#endif
   __HAL_RCC_DMA2_CLK_ENABLE();
   hwStop();
 
@@ -96,16 +117,27 @@ static void hwStart(void)
    * continuous DMA requests, dual regular simultaneous. */
   ADC123_COMMON->CCR = ADC_CCR_ADCPRE_0 | ADC_CCR_DMA_1 | ADC_CCR_DDS | ADC_CCR_MULTI_2 | ADC_CCR_MULTI_1;
 
+#if ACQ_FAST
+  /* 15-cycle sampling on every channel: 5 x 27 / 21 MHz = 6.43 us, below the 7.10 us
+   * trigger period at the highest tracked frequency (55 Hz). */
+  ADC1->SMPR1 = ADC2->SMPR1 = 0x01249249U;
+  ADC1->SMPR2 = ADC2->SMPR2 = 0x09249249U;
+#else
   /* 480-cycle sampling on every channel: 5 x 492 / 21 MHz = 117 us < 156 us period.
    * Long sampling suits the ~37 kOhm VBAT divider and the CT/AMC RC filters. */
   ADC1->SMPR1 = ADC2->SMPR1 = 0x07FFFFFFU;
   ADC1->SMPR2 = ADC2->SMPR2 = 0x3FFFFFFFU;
+#endif
   ADC1->CR1 = ADC2->CR1 = ADC_CR1_SCAN;
   ADC1->SQR1 = ADC2->SQR1 = (RANKS - 1U) << ADC_SQR1_L_Pos;
   ADC1->SQR2 = ADC2->SQR2 = 0U;
   ADC1->SQR3 = (10U << 0) | (0U << 5) | (4U << 10) | (8U << 15) | (6U << 20);
   ADC2->SQR3 = (12U << 0) | (3U << 5) | (5U << 10) | (9U << 15) | (13U << 20);
+#if ACQ_FAST
+  ADC1->CR2 = ADC_CR2_EXTEN_0 | (ADC_EXTSEL_T8_TRGO << ADC_CR2_EXTSEL_Pos);  /* master: TIM8 TRGO rising */
+#else
   ADC1->CR2 = ADC_CR2_EXTEN_0 | (ADC_EXTSEL_T3_TRGO << ADC_CR2_EXTSEL_Pos);  /* master: TIM3 TRGO rising */
+#endif
   ADC2->CR2 = 0U;                                                          /* slave follows master */
   ADC1->CR2 |= ADC_CR2_ADON;
   ADC2->CR2 |= ADC_CR2_ADON;
@@ -115,8 +147,17 @@ static void hwStart(void)
   dmaError = false;
   DMA2_Stream0->CR = 0U;
   DMA2_Stream0->PAR = (uint32_t)&ADC123_COMMON->CDR;
+#if ACQ_FAST
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;   /* DWT cycle counter for the ISR cost */
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  slowPos = 0U;
+  railBits = 0U;
+  DMA2_Stream0->M0AR = (uint32_t)fastBuf;
+  DMA2_Stream0->NDTR = FAST_WORDS;
+#else
   DMA2_Stream0->M0AR = (uint32_t)buf;
   DMA2_Stream0->NDTR = BUF_WORDS;
+#endif
   DMA2_Stream0->FCR = 0U;   /* direct mode */
   DMA2_Stream0->CR = (0U << DMA_SxCR_CHSEL_Pos) | DMA_SxCR_PL_1 | DMA_SxCR_MSIZE_1 | DMA_SxCR_PSIZE_1 |
       DMA_SxCR_MINC | DMA_SxCR_CIRC | DMA_SxCR_HTIE | DMA_SxCR_TCIE | DMA_SxCR_TEIE | DMA_SxCR_DMEIE;
@@ -124,6 +165,17 @@ static void hwStart(void)
   HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
   DMA2_Stream0->CR |= DMA_SxCR_EN;
 
+#if ACQ_FAST
+  TIM8->CR1 = 0U;
+  TIM8->PSC = 0U;
+  TIM8->RCR = 0U;
+  TIM8->ARR = TIM8_ARR;
+  TIM8->CR2 = TIM_CR2_MMS_1;     /* update event -> TRGO */
+  TIM8->EGR = TIM_EGR_UG;
+  TIM8->SR = 0U;
+  TIM8->CR1 = TIM_CR1_ARPE | TIM_CR1_CEN;   /* ARR preloaded: frequency tracking changes it glitch-free */
+  windowFs = (float)TIM8_HZ / (float)(TIM8_ARR + 1U) / (float)ACQ_DECIM;
+#else
   TIM3->CR1 = 0U;
   TIM3->PSC = 0U;
   TIM3->ARR = TIM3_ARR;
@@ -132,15 +184,70 @@ static void hwStart(void)
   TIM3->SR = 0U;
   TIM3->CR1 = TIM_CR1_ARPE | TIM_CR1_CEN;   /* ARR preloaded: frequency tracking changes it glitch-free */
   windowFs = (float)SAMPLE_HZ;
+#endif
 }
+
+#if ACQ_FAST
+/* Average every ACQ_DECIM fast sequences of one DMA half into one 6.4 kHz sample in buf.
+ * Packed words are summed in two groups of 10 (10 x 4095 fits 16 bits, no carry between
+ * the ADC1/ADC2 halves). Rails are checked on every fast sample so OUT_OF_RANGE keeps
+ * its 0.9.x meaning. Returns true when a 64-sample half of buf is complete.
+ * Built with -O2 even in the -O0 Debug build: it runs ~800 times per second. */
+#define DECIM_GROUP (ACQ_DECIM / 2U)
+__attribute__((optimize("O2")))
+static bool decimate(const volatile uint32_t *p)
+{
+  bool halfDone = false;
+  uint32_t rail = 0U;
+  for (unsigned int g = 0; g < FAST_HALF_SEQ / ACQ_DECIM; g++) {
+    uint32_t a[RANKS] = { 0 }, b[RANKS] = { 0 };
+    for (unsigned int s = 0; s < ACQ_DECIM; s++, p += RANKS) {
+      uint32_t *acc = s < DECIM_GROUP ? a : b;
+      for (unsigned int r = 0; r < ACQ_AC_CHANNELS; r++) {
+        uint32_t w = p[r];
+        acc[r] += w;
+        if (((w & 0xFFFFU) - (ADC_LOW_RAIL + 1U)) > RAIL_SPAN || ((w >> 16) - (ADC_LOW_RAIL + 1U)) > RAIL_SPAN)
+          rail |= 1U << r;
+      }
+      uint32_t w = p[4];
+      acc[4] += w;
+      if (((w & 0xFFFFU) - (ADC_LOW_RAIL + 1U)) > RAIL_SPAN) rail |= 1U << 4;   /* CT only, not VBAT */
+    }
+    volatile uint32_t *o = &buf[slowPos * RANKS];
+    for (unsigned int r = 0; r < RANKS; r++) {
+      uint32_t lo = (a[r] & 0xFFFFU) + (b[r] & 0xFFFFU), hi = (a[r] >> 16) + (b[r] >> 16);
+      o[r] = (((hi + ACQ_DECIM / 2U) / ACQ_DECIM) << 16) | ((lo + ACQ_DECIM / 2U) / ACQ_DECIM);
+    }
+    if (++slowPos == HALF_SAMPLES) halfDone = true;
+    else if (slowPos == 2U * HALF_SAMPLES) { slowPos = 0U; halfDone = true; }
+  }
+  railBits |= rail;
+  return halfDone;
+}
+#endif
 
 void DMA2_Stream0_IRQHandler(void)
 {
   uint32_t isr = DMA2->LISR;
   DMA2->LIFCR = isr & (DMA_LISR_FEIF0 | DMA_LISR_DMEIF0 | DMA_LISR_TEIF0 | DMA_LISR_HTIF0 | DMA_LISR_TCIF0);
   if (isr & (DMA_LISR_TEIF0 | DMA_LISR_DMEIF0)) dmaError = true;
+#if ACQ_FAST
+  uint32_t t0 = DWT->CYCCNT;
+  bool ht = (isr & DMA_LISR_HTIF0) != 0U, tc = (isr & DMA_LISR_TCIF0) != 0U;
+  bool notify = false;
+  if (ht && tc) dmaError = true;            /* this interrupt was late: a fast half was lost, resync */
+  else if (ht || tc) {
+    if (decimate(&fastBuf[(tc ? 1U : 0U) * FAST_HALF_SEQ * RANKS])) { halvesDone++; notify = true; }
+  }
+  uint32_t dt = DWT->CYCCNT - t0;
+  isrCycSum += dt;
+  isrCalls++;
+  if (dt > isrCycMax) isrCycMax = dt;
+  if (!notify && !dmaError) return;
+#else
   if (isr & DMA_LISR_HTIF0) halvesDone++;
   if (isr & DMA_LISR_TCIF0) halvesDone++;
+#endif
   BaseType_t woken = pdFALSE;
   if (task != NULL) vTaskNotifyGiveFromISR(task, &woken);
   portYIELD_FROM_ISR(woken);
@@ -152,6 +259,14 @@ void DMA2_Stream0_IRQHandler(void)
 static void accumulate(unsigned int half, uint32_t base, bool contiguous)
 {
   const volatile uint32_t *p = &buf[half * HALF_SAMPLES * RANKS];
+#if ACQ_FAST
+  taskENTER_CRITICAL();
+  uint32_t rb = railBits;
+  railBits = 0U;
+  taskEXIT_CRITICAL();
+  for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) if (rb & (1U << ch)) win.rail[ch] = true;
+  if (rb & (1U << 4)) win.ctRail = true;
+#endif
   for (unsigned int s = 0; s < HALF_SAMPLES; s++, p += RANKS) {
     int32_t dv[ACQ_AC_CHANNELS];
     for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) {
@@ -274,9 +389,32 @@ static void finishWindow(uint32_t nextIdx)
   pqNext.dc_i = (float)win.ctSum / (float)n;
   pqNext.start_idx = nextIdx;
   Pq_BeginWindow(&pqNext);
+#if ACQ_FAST
+  uint32_t arr = Pq_NextArr(TIM8_ARR, TIM8_HZ / ACQ_DECIM);
+  TIM8->ARR = arr;                                       /* takes effect at the next update */
+  windowFs = (float)TIM8_HZ / (float)(arr + 1U) / (float)ACQ_DECIM;
+  {
+    /* DMA interrupt cost, logged once a minute while S1 is on the bench */
+    static uint32_t logWindows;
+    if (++logWindows >= 60U) {
+      logWindows = 0U;
+      taskENTER_CRITICAL();
+      uint32_t mx = isrCycMax, sum = isrCycSum, calls = isrCalls;
+      isrCycMax = 0U; isrCycSum = 0U; isrCalls = 0U;
+      taskEXIT_CRITICAL();
+      uint32_t avg = calls ? sum / calls : 0U;
+      /* load %% x100 = avg cycles x calls per second / core clock */
+      uint32_t loadX100 = (uint32_t)((uint64_t)sum * 100U * 100U / ((uint64_t)SystemCoreClock * 60U));
+      (void)DebugLog_Printf("ACQ: fast isr avg %lu max %lu cyc, %lu calls/min, load %lu.%02lu %%, fs %lu mHz\r\n",
+          (unsigned long)avg, (unsigned long)mx, (unsigned long)calls,
+          (unsigned long)(loadX100 / 100U), (unsigned long)(loadX100 % 100U), (unsigned long)(windowFs * 1000.0f));
+    }
+  }
+#else
   uint32_t arr = Pq_NextArr(TIM3_ARR, 84000000U);
   TIM3->ARR = arr;                                       /* takes effect at the next update */
   windowFs = 84000000.0f / (float)(arr + 1U);
+#endif
 
   s.cal_version = 0U;
   taskENTER_CRITICAL();
@@ -368,7 +506,7 @@ bool Acquisition_Start(void)
   task = xTaskCreateStatic(acquisitionTask, "acq", sizeof(stack) / sizeof(stack[0]), NULL,
       osPriorityNormal1, stack, &tcb);
   if (task != NULL)
-    (void)DebugLog_Printf("ACQ: dual ADC %u Hz, AMC3330 %s\r\n", SAMPLE_HZ, amcFitted ? "fitted" : "not fitted");
+    (void)DebugLog_Printf("ACQ: dual ADC %u Hz (x%u fast), AMC3330 %s\r\n", SAMPLE_HZ, ACQ_DECIM, amcFitted ? "fitted" : "not fitted");
   return task != NULL;
 }
 
