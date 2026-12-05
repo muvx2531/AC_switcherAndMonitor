@@ -48,6 +48,10 @@ P, PF and I THD differ systematically between slow and fast on the same board an
 and S agree). The fan current is very distorted (I THD ~160 %). Likely causes, not yet proven:
 the fast stream averages 20 samples (less aliasing of current harmonics above 3.2 kHz into
 h2–h25 than 0.9.x), and the CT is now sampled 5 us after the reference line instead of 94 us,
-so the CT phase correction is 20x smaller. **Which one is right needs a reference power meter.**
+so the CT phase correction is 20x smaller. Which one is right would need a reference power meter.
 
-Not done yet: tester app full run on 0.10.1, 24 h soak, reference P/PF/THD check.
+**Accepted as a known difference (owner, 2026-12-05):** P/PF/I THD are indicative values and
+this accuracy is not critical, so no reference-meter check is required. The fast readings are the
+new baseline; `ACQ_FAST 0` stays available if a comparison is ever wanted.
+
+Not done yet: tester app full run on 0.10.1, 24 h soak.
