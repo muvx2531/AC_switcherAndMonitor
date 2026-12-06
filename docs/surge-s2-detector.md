@@ -6,7 +6,7 @@ sections 3–5 (D2–D8). S2 keeps everything in RAM; S3 adds flash chip 2 stora
 ## Firmware
 
 | Part | Where |
-|---|---|
+|---|---|---|
 | Per-fast-sample detector (400 V threshold, hold 10 ms, stuck 2 ms, max 1 s), CT-only spike | `acquisition.c` `surgeHalf()` (DMA interrupt, O2) |
 | Enable mask (AMC fitted, rail on + 1 s, DIAG high per line), record queue, CT-spike dip filter | `acquisition.c` `surgeService()` |
 | Classification (surge / switching / cm_suspect / test), origin, level, MOV charging, wear (D8) | `surge.c` |
@@ -29,8 +29,8 @@ threshold from 1 s before it until then.
 
 ## Bench test 2026-12-06 (lot board MAC 02:81:B4:37:64:89, 230 V, 70 W fan on CH1, via FOTA)
 
-| Test | Result |
-|---|---|
+| Test | Result | |
+|---|---|---|
 | Detector on all lines, no load change | enabled, lines F, no events; ISR load 8.8 % (avg 18.5k cycles) | ✅ |
 | `SURGETEST` | event `test`, L1, incoming, lines F, 332 V, not counted | ✅ |
 | AC cut/restore x3 on 0.11.1 (24 V on) | 3 INTERRUPTION, 0 surge, **2 false cm_suspect** (CT spike) | ❌ -> 0.11.2 |
