@@ -25,7 +25,7 @@
 #define HIST_SIZE       0x400000UL
 #define EVENT_BASE      0x520000UL        /* layout 2 event log, 131,072 records */
 #define EVENT_SIZE      0x400000UL
-#define HOURLY_BASE     0x920000UL        /* layout 2: reserved for hourly PQ history (not written yet) */
+#define HOURLY_BASE     0x920000UL        /* layout 2: hourly PQ history, 65,536 hours (~7.5 years, 0.12.3) */
 #define HOURLY_SIZE     0x200000UL
 #define SUPER_MAGIC     0x54535353UL      /* "SSST" */
 #define LAYOUT_VERSION  2U
@@ -94,6 +94,7 @@ typedef struct {
 static Ring evRing = { EVENT_BASE, EVENT_SIZE, sizeof(EventRec), 0, 0, 0 };
 static Ring hiRing = { HIST_BASE, HIST_SIZE, sizeof(HistRec), 0, 0, 0 };
 static Ring enRing = { ENERGY_BASE, ENERGY_SIZE, sizeof(EnergyRec), 0, 0, 0 };
+static Ring hoRing = { HOURLY_BASE, HOURLY_SIZE, sizeof(HistRec), 0, 0, 0 };
 static Ring sgEvRing = { SG_EV_BASE, SG_EV_SIZE, sizeof(SgEvRec), 0, 0, 0, SG_CHIP };
 static Ring sgCkRing = { SG_CK_BASE, SG_CK_SIZE, sizeof(SgCkRec), 0, 0, 0, SG_CHIP };
 
@@ -163,7 +164,7 @@ static bool ringAppend(Ring *g, const void *data)
 }
 
 /* ---- state ---------------------------------------------------------------- */
-typedef enum { Q_EVENT, Q_MINUTE, Q_ENERGY, Q_CONFIG, Q_FORMAT, Q_SURGE, Q_SURGE_CK } QKind;
+typedef enum { Q_EVENT, Q_MINUTE, Q_ENERGY, Q_CONFIG, Q_FORMAT, Q_SURGE, Q_SURGE_CK, Q_HOUR } QKind;
 typedef struct {
   uint8_t kind;
   union {
@@ -392,6 +393,13 @@ static bool migrate(void)
     copied++;
     beat();
   }
+  /* the hourly partition is new in layout 2: make sure it holds nothing old */
+  for (uint32_t a = HOURLY_BASE; a < HOURLY_BASE + HOURLY_SIZE; a += SECTOR) {
+    if (W25Q128_Read(CHIP, a, first, sizeof(first)) != W25Q128_OK) return false;
+    for (unsigned int k = 0; k < sizeof(first); k++)
+      if (first[k] != 0xFFU) { if (W25Q128_EraseSector(CHIP, a) != W25Q128_OK) return false; break; }
+    if (((a / SECTOR) & 63U) == 0U) beat();
+  }
   /* the sector after the copy must be blank: the ring continues there */
   if (copied < EVENT_SIZE / SECTOR) {
     uint32_t next = EVENT_BASE + copied * SECTOR;
@@ -401,7 +409,7 @@ static bool migrate(void)
   }
   xSemaphoreTake(lock, portMAX_DELAY);
   Ring nr = { EVENT_BASE, EVENT_SIZE, sizeof(EventRec), 0, 0, 0, CHIP };
-  bool ok = ringMount(&nr) && nr.seq == oldSeq && writeSuper();
+  bool ok = ringMount(&nr) && nr.seq == oldSeq && writeSuper() && ringMount(&hoRing);
   if (ok) evRing = nr;
   xSemaphoreGive(lock);
   if (!ok) { (void)DebugLog_Printf("STORAGE: migration check failed (seq %lu -> %lu)\r\n", (unsigned long)oldSeq, (unsigned long)nr.seq); return false; }
@@ -457,7 +465,7 @@ static bool sgWriteCheckpoint(void)
 
 static bool mountAll(void)
 {
-  return ringMount(&evRing) && ringMount(&hiRing) && ringMount(&enRing);
+  return ringMount(&evRing) && ringMount(&hiRing) && ringMount(&enRing) && (layout < 2U || ringMount(&hoRing));
 }
 
 bool Storage_Init(void)
@@ -522,6 +530,10 @@ static void handle(QItem *q)
     case Q_MINUTE:
       q->u.hi.seq = hiRing.seq + 1U; q->u.hi.crc = crc32(&q->u.hi, offsetof(HistRec, crc));
       ok = ringAppend(&hiRing, &q->u.hi); break;
+    case Q_HOUR:
+      if (layout < 2U) break;                    /* migration failed: nowhere to put it */
+      q->u.hi.seq = hoRing.seq + 1U; q->u.hi.crc = crc32(&q->u.hi, offsetof(HistRec, crc));
+      ok = ringAppend(&hoRing, &q->u.hi); break;
     case Q_ENERGY: {
       EnergyRec e; memset(&e, 0xFF, sizeof(e));
       e.seq = enRing.seq + 1U; e.rsv = 0; e.uwh = q->u.uwh;
@@ -601,6 +613,13 @@ void Storage_SaveMinute(const HistEntry *e)
   post(&q);
 }
 
+void Storage_SaveHour(uint32_t rtc_s, const HistEntry *e)
+{
+  QItem q; memset(&q, 0xFF, sizeof(q));
+  q.kind = Q_HOUR; q.u.hi.rtc_s = rtc_s; q.u.hi.e = *e; q.u.hi.rsv = 0;
+  post(&q);
+}
+
 void Storage_CheckpointEnergy(uint64_t energy_uwh)
 {
   if (energy_uwh == savedUwh) return;
@@ -632,6 +651,7 @@ void Storage_GetStatus(StStatus *out)
   out->state = state; out->event_seq = evRing.seq; out->history_seq = hiRing.seq; out->energy_seq = enRing.seq;
   out->layout = layout;
   out->history_records = hiRing.count; out->dropped = dropped; out->write_errors = writeErrors;
+  out->hourly_records = hoRing.count;
   out->energy_uwh_saved = savedUwh;
   out->surge_state = sgState; out->surge_seq = sgEvRing.seq; out->surge_ck_seq = sgCkRing.seq;
   out->surge_write_errors = sgWriteErrors;
@@ -671,32 +691,44 @@ uint32_t Storage_ReadEventsBefore(uint32_t before_seq, StEvent *out, uint32_t ma
   return n;
 }
 
+static uint32_t readHistRing(const Ring *g, uint32_t from_rtc_s, StHistoryFn fn, void *ctx);
+
 uint32_t Storage_ReadHistory(uint32_t from_rtc_s, StHistoryFn fn, void *ctx)
 {
-  if (!readable() || hiRing.seq == 0U) return 0U;
+  return readHistRing(&hiRing, from_rtc_s, fn, ctx);
+}
 
+uint32_t Storage_ReadHourly(uint32_t from_rtc_s, StHistoryFn fn, void *ctx)
+{
+  return readHistRing(&hoRing, from_rtc_s, fn, ctx);
+}
+
+static uint32_t readHistRing(const Ring *g, uint32_t from_rtc_s, StHistoryFn fn, void *ctx)
+{
+  if (!readable() || g->seq == 0U) return 0U;
   xSemaphoreTake(lock, portMAX_DELAY);
-  uint32_t sectors = hiRing.size / SECTOR, perSec = SECTOR / hiRing.rec;
-  uint32_t head = (hiRing.pos - hiRing.base) / SECTOR;          /* sector being written */
-  if ((hiRing.pos - hiRing.base) % SECTOR == 0U) head = (head + sectors - 1U) % sectors;
+  uint32_t sectors = g->size / SECTOR, perSec = SECTOR / g->rec;
+  uint32_t head = (g->pos - g->base) / SECTOR;                  /* sector being written */
+  if ((g->pos - g->base) % SECTOR == 0U) head = (head + sectors - 1U) % sectors;
   /* walk back to the first sector that starts before from_rtc_s (or the oldest) */
   uint32_t start = head, steps = 0;
   HistRec r;
   while (steps < sectors - 1U) {
     uint32_t prev = (start + sectors - 1U) % sectors;
-    if (W25Q128_Read(CHIP, hiRing.base + start * SECTOR, &r, sizeof(r)) != W25Q128_OK) break;
+    if (W25Q128_Read(CHIP, g->base + start * SECTOR, &r, sizeof(r)) != W25Q128_OK) break;
     if (!recValid((uint8_t *)&r, sizeof(r)) || r.rtc_s < from_rtc_s) break;
     HistRec pr;
-    if (W25Q128_Read(CHIP, hiRing.base + prev * SECTOR, &pr, sizeof(pr)) != W25Q128_OK ||
+    if (W25Q128_Read(CHIP, g->base + prev * SECTOR, &pr, sizeof(pr)) != W25Q128_OK ||
         !recValid((uint8_t *)&pr, sizeof(pr)) || pr.seq >= r.seq) break;
     start = prev; steps++;
   }
   uint32_t n = 0, lastSeq = 0;
   for (uint32_t s = start, k = 0; k <= steps; k++, s = (s + 1U) % sectors) {
-    if (W25Q128_Read(CHIP, hiRing.base + s * SECTOR, readerBuf, SECTOR) != W25Q128_OK) break;
+    if (W25Q128_Read(CHIP, g->base + s * SECTOR, readerBuf, SECTOR) != W25Q128_OK) break;
     for (uint32_t i = 0; i < perSec; i++) {
-      HistRec *h = (HistRec *)&readerBuf[i * hiRing.rec];
-      if (!recValid((uint8_t *)h, hiRing.rec) || h->seq <= lastSeq) break;
+      HistRec *h = (HistRec *)&readerBuf[i * g->rec];
+      if (!recValid((uint8_t *)h, g->rec) || h->seq <= lastSeq) break;
+
       lastSeq = h->seq;
       if (h->rtc_s >= from_rtc_s) { fn(h->rtc_s, &h->e, ctx); n++; }
     }

@@ -14,7 +14,7 @@
  *   0x020000  1 MiB   (layout 1 event log, left as is after migration; reserved)
  *   0x120000  4 MiB   PQ history      32-byte minute records (~91 days)
  *   0x520000  4 MiB   event log       32-byte records, ring of 4 KiB sectors (131,072)
- *   0x920000  2 MiB   reserved for hourly PQ history (~7.5 years, not written yet)
+ *   0x920000  2 MiB   hourly PQ history 32-byte records (65,536 hours, ~7.5 years, 0.12.3)
  *   0xFFF000  4 KiB   reserved for the bring-up flash test
 
  * Chip 2 (firmware slots below 0x202000 belong to FOTA and the bootloader), surge partition
@@ -92,6 +92,7 @@ typedef struct {
   uint32_t event_seq, history_seq, energy_seq;
   uint32_t layout;               /* chip 1 superblock layout (2 since 0.12.2) */
   uint32_t history_records;      /* valid minute records on flash */
+  uint32_t hourly_records;       /* valid hourly records on flash (layout 2) */
   uint32_t dropped;              /* requests dropped because the queue was full */
   uint32_t write_errors;
   uint64_t energy_uwh_saved;
@@ -108,6 +109,8 @@ bool Storage_Start(void);
 /* Any task (not ISR). Non-blocking; dropped and counted when the queue is full. */
 void Storage_LogEvent(StEventType type, int32_t a, int32_t b, int32_t c, int32_t d);
 void Storage_SaveMinute(const HistEntry *e);
+/* One hourly entry; rtc_s = last second of that RTC hour. */
+void Storage_SaveHour(uint32_t rtc_s, const HistEntry *e);
 void Storage_CheckpointEnergy(uint64_t energy_uwh);
 bool Storage_SetConfig(const StConfig *cfg);
 /* Erase the Storage partitions of chip 1 and format (serial STFORMAT only). */
@@ -127,6 +130,9 @@ uint32_t Storage_LastEventSeq(void);
 /* Iterate history records with rtc_s >= from_rtc_s, oldest first. */
 typedef void (*StHistoryFn)(uint32_t rtc_s, const HistEntry *e, void *ctx);
 uint32_t Storage_ReadHistory(uint32_t from_rtc_s, StHistoryFn fn, void *ctx);
+/* Same for the hourly records. */
+uint32_t Storage_ReadHourly(uint32_t from_rtc_s, StHistoryFn fn, void *ctx);
+
 
 /* ---- surge partition (chip 2) ---- */
 

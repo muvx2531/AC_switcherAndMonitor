@@ -4,9 +4,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* 24 h power-quality history: one entry per minute, 1440 entries in CCM (RAM only,
- * lost on reset until the Storage phase). Written by the Acquisition task once per
- * second (History_AddSecond); read by the web server (History_Get). docs/ac-quality.md */
+/* 24 h power-quality history: one entry per minute, 1440 entries in CCM (RAM), also saved to
+ * flash (Storage, ~91 days). Minutes are folded into hourly entries (RTC hour) that Storage
+ * keeps for ~7.5 years (layout 2, 0.12.3). Written by the Acquisition task once per second
+ * (History_AddSecond); read by the web server (History_Get). docs/ac-quality.md */
+
 
 #define HIST_LEN       1440U
 #define HIST_PERIOD_S  60U

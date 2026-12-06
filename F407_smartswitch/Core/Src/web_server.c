@@ -214,11 +214,13 @@ static void buildStatus(void)
   Storage_GetStatus(&st);
   Storage_GetConfig(&sc);
   put("\"storage\":{\"state\":\"%s\",\"layout\":%lu,\"event_seq\":%lu,\"history_records\":%lu,\"energy_saved_mwh\":%lu,"
-      "\"dropped\":%lu,\"write_errors\":%lu,\"config\":{\"seq\":%lu,\"amc\":%d,\"ct_phase_cdeg\":%d},"
+      "\"hourly_records\":%lu,\"dropped\":%lu,\"write_errors\":%lu,\"config\":{\"seq\":%lu,\"amc\":%d,\"ct_phase_cdeg\":%d},"
       "\"amc_active\":%s,\"rtc_s\":%lu,\"rtc_kept\":%s,"
       "\"surge\":{\"state\":\"%s\",\"event_seq\":%lu,\"checkpoint_seq\":%lu,\"write_errors\":%lu}},",
       Storage_StateName(st.state), (unsigned long)st.layout, (unsigned long)st.event_seq, (unsigned long)st.history_records,
-      (unsigned long)(st.energy_uwh_saved / 1000U), (unsigned long)st.dropped, (unsigned long)st.write_errors,
+      (unsigned long)(st.energy_uwh_saved / 1000U), (unsigned long)st.hourly_records, (unsigned long)st.dropped,
+      (unsigned long)st.write_errors,
+
       (unsigned long)sc.seq, sc.amc_fitted == 0xFFU ? -1 : (int)sc.amc_fitted, (int)sc.ct_phase_cdeg,
       Acquisition_AmcFitted() ? "true" : "false", (unsigned long)Boot_RtcSeconds(), Boot_RtcKept() ? "true" : "false",
       Storage_StateName(st.surge_state), (unsigned long)st.surge_seq, (unsigned long)st.surge_ck_seq,
@@ -560,10 +562,15 @@ static error_t sendHistory2(HttpConnection *connection)
   if (strstr(q, "range=7d")) { span = 7U * 86400U; bucket = 600U; }
   else if (strstr(q, "range=30d")) { span = 30U * 86400U; bucket = 1800U; }
   else if (strstr(q, "range=90d")) { span = 90U * 86400U; bucket = 3600U; }
+  bool hourly = false;                         /* longer ranges: hourly records (layout 2) */
+  if (strstr(q, "range=1y")) { span = 366U * 86400U; bucket = 43200U; hourly = true; }
+  else if (strstr(q, "range=5y")) { span = 5U * 366U * 86400U; bucket = 259200U; hourly = true; }
   uint32_t now = Boot_RtcSeconds();
   memset(&g, 0, sizeof(g));
   g.c = connection; g.bucket = bucket; g.key = UINT32_MAX; g.mn = INT16_MAX; g.mx = INT16_MIN;
-  uint8_t hdr[16] = { 'P', 'Q', 'H', '2', 2U, 9U, 22U, 0U, (uint8_t)bucket, (uint8_t)(bucket >> 8), 0U, 0U };
+  /* bucket: u16 at 8 (as before) and its high 16 bits at 10 (0 for buckets < 65536 s) */
+  uint8_t hdr[16] = { 'P', 'Q', 'H', '2', 2U, 9U, 22U, 0U, (uint8_t)bucket, (uint8_t)(bucket >> 8),
+                      (uint8_t)(bucket >> 16), (uint8_t)(bucket >> 24) };
   memcpy(&hdr[12], &now, 4);
   connection->response.statusCode = 200;
   connection->response.contentType = "application/octet-stream";
@@ -575,7 +582,9 @@ static error_t sendHistory2(HttpConnection *connection)
     StStatus st;
     Storage_GetStatus(&st);
     uint32_t from = now > span ? now - span : 0U;
-    if (st.state == ST_STATE_READY && st.history_records > 0U) {
+    if (hourly) {
+      if (st.state == ST_STATE_READY) (void)Storage_ReadHourly(from, aggCallback, &g);
+    } else if (st.state == ST_STATE_READY && st.history_records > 0U) {
       (void)Storage_ReadHistory(from, aggCallback, &g);
     } else {
       /* no flash history: the RAM ring (uptime based) mapped onto RTC time */
