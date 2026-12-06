@@ -95,6 +95,8 @@ void Surge_Process(const SurgeRaw *r, uint32_t now_seq, float fast_hz);
 /* Acquisition task, once per second: watch state and blind time. */
 void Surge_Second(bool enabled, uint8_t en_mask);
 void Surge_NoteLost(uint32_t n);
+/* A CT-only spike dropped because the AC supply dipped around it (cut / restore). */
+void Surge_NoteCtDip(void);
 /* Control task: called just before each PCA9536 latch write (switching window, 50 ms). */
 void Surge_NoteSwitch(uint8_t mask);
 /* Any task. */

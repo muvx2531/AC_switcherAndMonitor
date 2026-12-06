@@ -21,6 +21,8 @@ void Pq_BeginWindow(const PqWindowSetup *setup);
 void Pq_Sample(const int32_t d[ACQ_AC_CHANNELS], int32_t ct, uint32_t sampleIdx);
 /* contiguous: this half directly follows the previous processed half. */
 void Pq_HalfDone(bool contiguous, uint32_t nowMs);
+/* True if the supply was below the sag threshold in a half-cycle at or after sinceMs (same clock as nowMs). */
+bool Pq_DipSince(uint32_t sinceMs);
 /* n: samples in the window; fs: sample rate used (Hz); vRefRms/iRms in counts (DC removed);
  * ctValid: CT validity VALID. Fills out (keeps counters/energy/last event). */
 void Pq_EndWindow(uint32_t n, float fs, float vRefRms, float iRms, bool ctValid,

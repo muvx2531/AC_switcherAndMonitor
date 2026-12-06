@@ -58,6 +58,8 @@ static bool freqValid;
 
 /* events */
 static AcqPqEvent evState;
+static volatile uint32_t lastDipMs;   /* last half-cycle with the supply below the sag threshold */
+static volatile bool dipSeen;
 static AcqPqEventRecord evRec;
 static uint32_t sagCount, swellCount, intrCount;
 static bool eventsActive;
@@ -198,6 +200,7 @@ void Pq_HalfDone(bool contiguous, uint32_t nowMs)
 
   if (supply < acc.supplyMin) acc.supplyMin = supply;
   if (supply > acc.supplyMax) acc.supplyMax = supply;
+  if (supply < SAG_START) { lastDipMs = nowMs; dipSeen = true; }
 
   switch (evState) {
     case PQ_EV_NONE:
@@ -359,4 +362,9 @@ uint32_t Pq_NextArr(uint32_t nominalArr, uint32_t timerHz)
   uint32_t a = (uint32_t)(arr + 0.5f);
   uint32_t lo = nominalArr - nominalArr / 10U, hi = nominalArr + nominalArr / 10U;
   return a < lo ? lo : a > hi ? hi : a;
+}
+
+bool Pq_DipSince(uint32_t sinceMs)
+{
+  return dipSeen && (int32_t)(lastDipMs - sinceMs) >= 0;
 }

@@ -443,10 +443,25 @@ static void surgeService(void)
     for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) if (readDiag(ch)) en |= (uint8_t)(1U << ch);
   surgeEnMask = en;
   float fastHz = windowFs * (float)ACQ_DECIM;
+  /* A CT-only spike is held 300 ms and dropped if the supply dipped from 1 s before it to then:
+   * cutting or restoring the AC (fan inrush, contact arcing) puts the CT on a rail. */
+  static SurgeRaw ctPend;
+  static uint32_t ctPendMs;
+  static bool ctPendHas;
+  uint32_t nowMs = (uint32_t)(now * portTICK_PERIOD_MS);
   while (surgeQTail != surgeQHead) {
     SurgeRaw r = surgeQ[surgeQTail % SURGE_Q];
     surgeQTail++;
+    if (r.flags & SURGE_RAW_CT_ONLY) {
+      if (!ctPendHas) { ctPend = r; ctPendMs = nowMs; ctPendHas = true; }
+      continue;
+    }
     Surge_Process(&r, fastSeq, fastHz);
+  }
+  if (ctPendHas && nowMs - ctPendMs >= 300U) {
+    ctPendHas = false;
+    if (Pq_DipSince(ctPendMs - 1000U)) Surge_NoteCtDip();
+    else Surge_Process(&ctPend, fastSeq, fastHz);
   }
   uint32_t lost = surgeQLost;
   if (lost) { taskENTER_CRITICAL(); surgeQLost -= lost; taskEXIT_CRITICAL(); Surge_NoteLost(lost); }

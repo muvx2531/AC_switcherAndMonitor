@@ -199,6 +199,14 @@ void Surge_NoteLost(uint32_t n)
   taskEXIT_CRITICAL();
 }
 
+void Surge_NoteCtDip(void)
+{
+  taskENTER_CRITICAL();
+  st.ignored++;
+  taskEXIT_CRITICAL();
+  (void)DebugLog_Printf("SURGE: ignored CT spike at an AC dip\r\n");
+}
+
 void Surge_GetStatus(SurgeStatus *out)
 {
   taskENTER_CRITICAL();
