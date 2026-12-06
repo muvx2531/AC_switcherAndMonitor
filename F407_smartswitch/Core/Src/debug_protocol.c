@@ -180,7 +180,22 @@ static void rxTask(void *argument)
   bool collecting = false;
   uint32_t consumed = 0;
   for (;;) {
-    if (rxFailed) { (void)DebugLog_Printf("protocol: UART RX failure; reboot required\r\n"); vTaskDelete(NULL); }
+    if (rxFailed) {
+      /* A framing/noise/overrun error (e.g. plugging the ST-LINK cable in while running) used to
+       * stop the command interface until a reboot. Restart the RX DMA instead; TX is untouched. */
+      rxFailed = false;
+      (void)HAL_UART_AbortReceive(serial);
+      __HAL_UART_CLEAR_PEFLAG(serial);   /* SR read then DR read: clears PE, FE, NE and ORE */
+      taskENTER_CRITICAL();
+      rxWraps = 0U;
+      taskEXIT_CRITICAL();
+      consumed = 0U; used = 0U; collecting = false;
+      bool ok = HAL_UART_Receive_DMA(serial, rxData, sizeof(rxData)) == HAL_OK;
+      (void)DebugLog_Printf("protocol: UART RX error, receiver %s\r\n", ok ? "restarted" : "restart FAILED");
+      if (!ok) rxFailed = true;
+      vTaskDelay(pdMS_TO_TICKS(ok ? 20U : 1000U));   /* no busy loop on a noisy line */
+      continue;
+    }
     taskENTER_CRITICAL();
     uint32_t wraps = rxWraps;
     uint32_t remaining = __HAL_DMA_GET_COUNTER(serial->hdmarx);
