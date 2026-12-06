@@ -452,10 +452,12 @@ static void surgeService(void)
   while (surgeQTail != surgeQHead) {
     SurgeRaw r = surgeQ[surgeQTail % SURGE_Q];
     surgeQTail++;
-    if (r.flags & SURGE_RAW_CT_ONLY) {
+    /* a CT spike right after a relay write is switching, whatever the supply did */
+    if ((r.flags & SURGE_RAW_CT_ONLY) && !Surge_InSwitchWindow(nowMs - 10U)) {
       if (!ctPendHas) { ctPend = r; ctPendMs = nowMs; ctPendHas = true; }
       continue;
     }
+
     Surge_Process(&r, fastSeq, fastHz);
   }
   if (ctPendHas && nowMs - ctPendMs >= 300U) {

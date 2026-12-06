@@ -47,7 +47,14 @@ static uint8_t rateCollapsedMask;
 
 static uint32_t nowMs(void) { return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS); }
 
+bool Surge_InSwitchWindow(uint32_t up_ms)
+{
+  int32_t d = (int32_t)(up_ms - lastSwitchMs);
+  return switchSeen && d >= -5 && d <= (int32_t)SWITCH_WINDOW_MS;
+}
+
 void Surge_NoteSwitch(uint8_t mask)
+
 {
   (void)mask;
   lastSwitchMs = nowMs();
@@ -218,9 +225,10 @@ void Surge_Process(const SurgeRaw *r, uint32_t now_seq, float fast_hz)
 
   /* rate limit (design 7): per line (lowest line of the event, CT-only in its own bucket),
    * SURGE_RATE_PER_MIN stored events a minute; the rest are counted and summarized. Self-test
-   * events are never stored and take seq 0. */
-  bool test = e.type == SURGE_T_TEST, store = !test;
-  if (store) {
+   * events are stored (so the whole chain detector -> flash -> event log -> remote can be
+   * checked) but never counted and not rate limited. */
+  bool test = e.type == SURGE_T_TEST, store = true;
+  if (!test) {
     uint32_t minute = e.up_ms / 60000U;
     if (minute != rateMinute) { rateMinute = minute; memset(rateCount, 0, sizeof(rateCount)); }
     unsigned int b = SURGE_LINES;
@@ -238,13 +246,13 @@ void Surge_Process(const SurgeRaw *r, uint32_t now_seq, float fast_hz)
   if (!test && !store) st.collapsed++;
   st.last = e;
   st.has_last = true;
-  if (store || test) pushRecent(&e);
+  if (store) pushRecent(&e);
   taskEXIT_CRITICAL();
 
   if (store) storeEvent(&e);
   if (!test) ckDirty = true;
   if (wearChanged) { ckNow = true; logWear(); }
-  if (store || test)
+  if (store)
     (void)DebugLog_Printf("SURGE: #%lu %s %s L%u lines %X on %X peak %u.%u V t_over %u us t_clip %u us cm %X movs %X +%lu ppm\r\n",
         (unsigned long)e.seq, Surge_TypeName(e.type), Surge_OriginName(e.origin), e.level, e.mask, e.on_mask,
         e.peak_dv / 10U, e.peak_dv % 10U, e.t_over_us, e.t_clip_us, e.cm_reason, e.mov_mask, (unsigned long)e.wear_ppm);

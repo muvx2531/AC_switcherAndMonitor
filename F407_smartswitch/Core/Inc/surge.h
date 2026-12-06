@@ -127,6 +127,8 @@ void Surge_NoteLost(uint32_t n);
 void Surge_NoteCtDip(void);
 /* Control task: called just before each PCA9536 latch write (switching window, 50 ms). */
 void Surge_NoteSwitch(uint8_t mask);
+/* True if up_ms (uptime, ms) is within the switching window of the last latch write. */
+bool Surge_InSwitchWindow(uint32_t up_ms);
 /* Any task. */
 void Surge_GetStatus(SurgeStatus *out);
 /* Newest first; returns the number copied. */
