@@ -5,15 +5,18 @@
 #include "pq_history.h"
 
 /* Storage service (docs/architecture/tasks/storage.md, Phase 5a): the only writer of the
- * W25Q128 flash. Chip 1 layout (decision D8, 2026-11-25):
+ * W25Q128 flash. Chip 1 layout 2 (surge design 7.2; layout 1 = fw <= 0.12.1, migrated at boot):
  *
  *   0x000000  4 KiB   config A        A/B copies, highest valid sequence wins
  *   0x001000  4 KiB   config B
- *   0x002000  4 KiB   superblock      layout magic/version; written once at format
+ *   0x002000  4 KiB   superblock      layout magic/version
  *   0x010000  64 KiB  energy ring     16-byte checkpoints of the energy counter
- *   0x020000  1 MiB   event log       32-byte records, ring of 4 KiB sectors
+ *   0x020000  1 MiB   (layout 1 event log, left as is after migration; reserved)
  *   0x120000  4 MiB   PQ history      32-byte minute records (~91 days)
+ *   0x520000  4 MiB   event log       32-byte records, ring of 4 KiB sectors (131,072)
+ *   0x920000  2 MiB   reserved for hourly PQ history (~7.5 years, not written yet)
  *   0xFFF000  4 KiB   reserved for the bring-up flash test
+
  * Chip 2 (firmware slots below 0x202000 belong to FOTA and the bootloader), surge partition
  * (docs/surge-detection-design.md 7.1; never erased by STFORMAT or FOTA, never reset):
  *   0x300000  4 KiB   surge superblock
@@ -81,11 +84,13 @@ typedef enum {
   ST_STATE_READY,
   ST_STATE_UNFORMATTED,  /* foreign data found: writes disabled until serial STFORMAT */
   ST_STATE_FAULT,        /* flash not answering or repeated write failures */
+  ST_STATE_MIGRATING,    /* layout 1 -> 2 copy running after boot: reads OK, writes wait in the queue */
 } StState;
 
 typedef struct {
   StState state;
   uint32_t event_seq, history_seq, energy_seq;
+  uint32_t layout;               /* chip 1 superblock layout (2 since 0.12.2) */
   uint32_t history_records;      /* valid minute records on flash */
   uint32_t dropped;              /* requests dropped because the queue was full */
   uint32_t write_errors;

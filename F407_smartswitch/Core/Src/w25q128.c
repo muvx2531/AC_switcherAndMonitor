@@ -162,7 +162,19 @@ W25Q128_Result W25Q128_EraseSector(W25Q128_Chip chip, uint32_t address)
   xSemaphoreGive(busMutex); return r;
 }
 
+W25Q128_Result W25Q128_EraseBlock64(W25Q128_Chip chip, uint32_t address)
+{
+  if (address >= W25Q128_CAPACITY || address % 0x10000UL != 0U) return W25Q128_INVALID;
+  W25Q128_Result r = lockBus(chip); if (r != W25Q128_OK) return r;
+  r = waitReady(chip, ERASE_TIMEOUT_MS);
+  if (r == W25Q128_OK) r = writeEnable(chip);
+  if (r == W25Q128_OK) { addressCommand(0xD8, address); r = transfer(chip, 4); }
+  if (r == W25Q128_OK) r = waitReady(chip, ERASE_TIMEOUT_MS);
+  xSemaphoreGive(busMutex); return r;
+}
+
 static void dmaSignal(SPI_HandleTypeDef *spi, bool error)
+
 {
   if (spi != bus || !transferActive) return;
   BaseType_t wake = pdFALSE;

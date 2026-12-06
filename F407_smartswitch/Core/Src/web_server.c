@@ -213,11 +213,11 @@ static void buildStatus(void)
   StConfig sc;
   Storage_GetStatus(&st);
   Storage_GetConfig(&sc);
-  put("\"storage\":{\"state\":\"%s\",\"event_seq\":%lu,\"history_records\":%lu,\"energy_saved_mwh\":%lu,"
+  put("\"storage\":{\"state\":\"%s\",\"layout\":%lu,\"event_seq\":%lu,\"history_records\":%lu,\"energy_saved_mwh\":%lu,"
       "\"dropped\":%lu,\"write_errors\":%lu,\"config\":{\"seq\":%lu,\"amc\":%d,\"ct_phase_cdeg\":%d},"
       "\"amc_active\":%s,\"rtc_s\":%lu,\"rtc_kept\":%s,"
       "\"surge\":{\"state\":\"%s\",\"event_seq\":%lu,\"checkpoint_seq\":%lu,\"write_errors\":%lu}},",
-      Storage_StateName(st.state), (unsigned long)st.event_seq, (unsigned long)st.history_records,
+      Storage_StateName(st.state), (unsigned long)st.layout, (unsigned long)st.event_seq, (unsigned long)st.history_records,
       (unsigned long)(st.energy_uwh_saved / 1000U), (unsigned long)st.dropped, (unsigned long)st.write_errors,
       (unsigned long)sc.seq, sc.amc_fitted == 0xFFU ? -1 : (int)sc.amc_fitted, (int)sc.ct_phase_cdeg,
       Acquisition_AmcFitted() ? "true" : "false", (unsigned long)Boot_RtcSeconds(), Boot_RtcKept() ? "true" : "false",

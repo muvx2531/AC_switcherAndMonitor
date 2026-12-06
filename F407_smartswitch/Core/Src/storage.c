@@ -19,12 +19,16 @@
 #define SUPER           0x002000UL
 #define ENERGY_BASE     0x010000UL
 #define ENERGY_SIZE     0x010000UL
-#define EVENT_BASE      0x020000UL
-#define EVENT_SIZE      0x100000UL
+#define EVENT_BASE_V1   0x020000UL        /* layout 1 event log; reserved (left as is) after migration */
+#define EVENT_SIZE_V1   0x100000UL
 #define HIST_BASE       0x120000UL
 #define HIST_SIZE       0x400000UL
+#define EVENT_BASE      0x520000UL        /* layout 2 event log, 131,072 records */
+#define EVENT_SIZE      0x400000UL
+#define HOURLY_BASE     0x920000UL        /* layout 2: reserved for hourly PQ history (not written yet) */
+#define HOURLY_SIZE     0x200000UL
 #define SUPER_MAGIC     0x54535353UL      /* "SSST" */
-#define LAYOUT_VERSION  1U
+#define LAYOUT_VERSION  2U
 #define CFG_MAGIC       0x47464353UL      /* "SCFG" */
 #define BLANK32         0xFFFFFFFFUL
 /* surge partition on chip 2 (design 7.1) */
@@ -96,6 +100,8 @@ static Ring sgCkRing = { SG_CK_BASE, SG_CK_SIZE, sizeof(SgCkRec), 0, 0, 0, SG_CH
 static uint8_t rbuf[SECTOR] __attribute__((section(".ccmbss")));   /* storage task / init only */
 static uint8_t wbuf[256];                                            /* program source (SRAM) */
 
+static void beat(void);
+
 static bool recValid(const uint8_t *r, uint32_t rec)
 {
   uint32_t seq, crc;
@@ -120,7 +126,7 @@ static bool ringMount(Ring *g)
       validSectors++;
       if (recSeq(r) > bestSeq) { bestSeq = recSeq(r); bestSec = s; }
     }
-    if ((s & 63U) == 0U) Supervisor_Heartbeat();
+    if ((s & 63U) == 0U) beat();
   }
   if (bestSec == BLANK32) { g->pos = g->base; g->seq = 0; g->count = 0; return true; }
   uint32_t secAddr = g->base + bestSec * SECTOR;
@@ -184,14 +190,25 @@ static StConfig config = { .seq = 0, .amc_fitted = 0xFF, .ct_phase_cdeg = 0,
 static uint32_t cfgSlotNext = CFG_A;
 static uint64_t restoredUwh, savedUwh;
 static volatile uint32_t dropped, writeErrors;
+static volatile uint32_t layout;                  /* superblock layout found at boot / after migration */
 static volatile StState sgState = ST_STATE_INIT;
 static volatile uint32_t sgWriteErrors;
 static volatile bool sgCkQueued;
+
+/* Watchdog: long flash work calls this from the default task (boot) or the storage task. */
+static void beat(void)
+{
+  if (task != NULL && xTaskGetCurrentTaskHandle() == task) Supervisor_TaskHeartbeat(SUP_TASK_STORAGE);
+  else Supervisor_Heartbeat();
+}
+
+static bool readable(void) { return state == ST_STATE_READY || state == ST_STATE_MIGRATING; }
 
 const char *Storage_StateName(StState s)
 {
   switch (s) {
     case ST_STATE_READY: return "READY";
+    case ST_STATE_MIGRATING: return "MIGRATING";
     case ST_STATE_UNFORMATTED: return "UNFORMATTED";
     case ST_STATE_FAULT: return "FAULT";
     default: return "INIT";
@@ -276,44 +293,120 @@ static void loadEnergy(void)
   }
 }
 
-/* Superblock present -> READY. Absent and every partition sector starts blank -> write it.
- * Otherwise foreign data: stay UNFORMATTED (never erase what we did not write). */
-static bool checkFormat(bool forceFormat)
+static bool writeSuper(void)
 {
   SuperRec s;
-  if (W25Q128_Read(CHIP, SUPER, &s, sizeof(s)) != W25Q128_OK) return false;
-  if (!forceFormat && s.magic == SUPER_MAGIC && s.version == LAYOUT_VERSION && crc32(&s, offsetof(SuperRec, crc)) == s.crc)
-    return true;
-  if (!forceFormat) {
-    static const uint32_t regions[][2] = { { CFG_A, 3U * SECTOR }, { ENERGY_BASE, ENERGY_SIZE }, { EVENT_BASE, EVENT_SIZE }, { HIST_BASE, HIST_SIZE } };
-    uint8_t r[32];
-    for (unsigned int i = 0; i < 4U; i++) {
-      for (uint32_t a = regions[i][0]; a < regions[i][0] + regions[i][1]; a += SECTOR) {
-        if (W25Q128_Read(CHIP, a, r, sizeof(r)) != W25Q128_OK) return false;
-        for (unsigned int k = 0; k < sizeof(r); k++) if (r[k] != 0xFFU) {
-          (void)DebugLog_Printf("STORAGE: foreign data at 0x%06lX, writes disabled (serial STFORMAT erases)\r\n", (unsigned long)a);
-          state = ST_STATE_UNFORMATTED;
-          return false;
-        }
-        if (((a / SECTOR) & 63U) == 0U) Supervisor_Heartbeat();
-      }
-    }
-  } else {
-    (void)DebugLog_Printf("STORAGE: formatting chip 1 partitions\r\n");
-    static const uint32_t regions[][2] = { { CFG_A, 3U * SECTOR }, { ENERGY_BASE, ENERGY_SIZE }, { EVENT_BASE, EVENT_SIZE }, { HIST_BASE, HIST_SIZE } };
-    for (unsigned int i = 0; i < 4U; i++)
-      for (uint32_t a = regions[i][0]; a < regions[i][0] + regions[i][1]; a += SECTOR) {
-        if (W25Q128_EraseSector(CHIP, a) != W25Q128_OK) return false;
-        Supervisor_Heartbeat();
-      }
-  }
   memset(&s, 0xFF, sizeof(s));
   s.magic = SUPER_MAGIC; s.version = LAYOUT_VERSION;
   s.crc = crc32(&s, offsetof(SuperRec, crc));
   if (W25Q128_EraseSector(CHIP, SUPER) != W25Q128_OK) return false;
   memcpy(wbuf, &s, sizeof(s));
   if (W25Q128_ProgramPage(CHIP, SUPER, wbuf, sizeof(s)) != W25Q128_OK) return false;
+  SuperRec v;
+  if (W25Q128_Read(CHIP, SUPER, &v, sizeof(v)) != W25Q128_OK || memcmp(&v, &s, sizeof(s)) != 0) return false;
+  layout = LAYOUT_VERSION;
   (void)DebugLog_Printf("STORAGE: superblock written (layout %u)\r\n", LAYOUT_VERSION);
+  return true;
+}
+
+/* Every partition of layouts 1 and 2 (the surge partition is on chip 2 and never touched). */
+static const uint32_t partitions[][2] = { { CFG_A, 3U * SECTOR }, { ENERGY_BASE, ENERGY_SIZE }, { EVENT_BASE_V1, EVENT_SIZE_V1 },
+                                          { HIST_BASE, HIST_SIZE }, { EVENT_BASE, EVENT_SIZE }, { HOURLY_BASE, HOURLY_SIZE } };
+#define PARTITIONS (sizeof(partitions) / sizeof(partitions[0]))
+
+typedef enum { FMT_FAIL = 0, FMT_OK, FMT_MIGRATE } FmtResult;
+
+/* Superblock layout 2 -> OK; layout 1 -> MIGRATE (event log to 0x520000, design 7.2). Absent and
+ * every partition sector starts blank -> write it. Otherwise foreign data: stay UNFORMATTED
+ * (never erase what we did not write). forceFormat (serial STFORMAT): 64 KiB block erase. */
+static FmtResult checkFormat(bool forceFormat)
+{
+  SuperRec s;
+  if (W25Q128_Read(CHIP, SUPER, &s, sizeof(s)) != W25Q128_OK) return FMT_FAIL;
+  bool valid = s.magic == SUPER_MAGIC && crc32(&s, offsetof(SuperRec, crc)) == s.crc;
+  if (!forceFormat && valid && s.version == LAYOUT_VERSION) { layout = s.version; return FMT_OK; }
+  if (!forceFormat && valid && s.version == 1U) { layout = 1U; return FMT_MIGRATE; }
+  if (!forceFormat) {
+    uint8_t r[32];
+    for (unsigned int i = 0; i < PARTITIONS; i++) {
+      for (uint32_t a = partitions[i][0]; a < partitions[i][0] + partitions[i][1]; a += SECTOR) {
+        if (W25Q128_Read(CHIP, a, r, sizeof(r)) != W25Q128_OK) return FMT_FAIL;
+        for (unsigned int k = 0; k < sizeof(r); k++) if (r[k] != 0xFFU) {
+          (void)DebugLog_Printf("STORAGE: foreign data at 0x%06lX, writes disabled (serial STFORMAT erases)\r\n", (unsigned long)a);
+          state = ST_STATE_UNFORMATTED;
+          return FMT_FAIL;
+        }
+        if (((a / SECTOR) & 63U) == 0U) beat();
+      }
+    }
+  } else {
+    (void)DebugLog_Printf("STORAGE: formatting chip 1 partitions\r\n");
+    for (unsigned int i = 0; i < PARTITIONS; i++) {
+      uint32_t a = partitions[i][0], end = a + partitions[i][1];
+      while (a < end) {
+        bool block = (a % 0x10000UL) == 0U && end - a >= 0x10000UL;
+        if ((block ? W25Q128_EraseBlock64(CHIP, a) : W25Q128_EraseSector(CHIP, a)) != W25Q128_OK) return FMT_FAIL;
+        a += block ? 0x10000UL : SECTOR;
+        beat();
+      }
+    }
+  }
+  return writeSuper() ? FMT_OK : FMT_FAIL;
+}
+
+/* Layout 1 -> 2 (design 7.2), storage task, state MIGRATING: copy the event log sector by
+ * sector (oldest first, raw: records carry their own CRC) from 0x020000 to 0x520000, verify,
+ * then write the layout 2 superblock as the last step. A power cut before that leaves layout 1
+ * intact and the next boot starts again. New requests wait in the queue meanwhile. */
+static bool migrate(void)
+{
+  const uint32_t sectors = EVENT_SIZE_V1 / SECTOR, oldSeq = evRing.seq;
+  uint8_t first[32];
+  uint32_t oldest = 0, minSeq = BLANK32, copied = 0;
+  TickType_t t0 = xTaskGetTickCount();
+  (void)DebugLog_Printf("STORAGE: migrating to layout 2 (event log %lu records, seq %lu)\r\n",
+      (unsigned long)evRing.count, (unsigned long)oldSeq);
+  for (uint32_t s = 0; s < sectors; s++) {
+    if (W25Q128_Read(CHIP, EVENT_BASE_V1 + s * SECTOR, first, sizeof(first)) != W25Q128_OK) return false;
+    if (recValid(first, sizeof(EventRec)) && recSeq(first) < minSeq) { minSeq = recSeq(first); oldest = s; }
+    if ((s & 63U) == 0U) beat();
+  }
+  for (uint32_t i = 0; i < sectors && minSeq != BLANK32; i++) {
+    uint32_t src = EVENT_BASE_V1 + ((oldest + i) % sectors) * SECTOR, dst = EVENT_BASE + copied * SECTOR;
+    if (W25Q128_Read(CHIP, src, rbuf, SECTOR) != W25Q128_OK) return false;
+    if (!recValid(rbuf, sizeof(EventRec))) continue;
+    if (W25Q128_EraseSector(CHIP, dst) != W25Q128_OK) return false;
+    for (uint32_t p = 0; p < SECTOR; p += 256U) {
+      bool blank = true;
+      for (uint32_t k = 0; k < 256U && blank; k++) blank = rbuf[p + k] == 0xFFU;
+      if (blank) continue;
+      memcpy(wbuf, &rbuf[p], 256U);
+      if (W25Q128_ProgramPage(CHIP, dst + p, wbuf, 256U) != W25Q128_OK) return false;
+    }
+    uint8_t v[32];
+    for (uint32_t off = 0; off < SECTOR; off += sizeof(v))
+      if (W25Q128_Read(CHIP, dst + off, v, sizeof(v)) != W25Q128_OK || memcmp(v, &rbuf[off], sizeof(v)) != 0) {
+        (void)DebugLog_Printf("STORAGE: migration verify failed at 0x%06lX\r\n", (unsigned long)(dst + off));
+        return false;
+      }
+    copied++;
+    beat();
+  }
+  /* the sector after the copy must be blank: the ring continues there */
+  if (copied < EVENT_SIZE / SECTOR) {
+    uint32_t next = EVENT_BASE + copied * SECTOR;
+    if (W25Q128_Read(CHIP, next, first, sizeof(first)) != W25Q128_OK) return false;
+    for (unsigned int k = 0; k < sizeof(first); k++)
+      if (first[k] != 0xFFU) { if (W25Q128_EraseSector(CHIP, next) != W25Q128_OK) return false; break; }
+  }
+  xSemaphoreTake(lock, portMAX_DELAY);
+  Ring nr = { EVENT_BASE, EVENT_SIZE, sizeof(EventRec), 0, 0, 0, CHIP };
+  bool ok = ringMount(&nr) && nr.seq == oldSeq && writeSuper();
+  if (ok) evRing = nr;
+  xSemaphoreGive(lock);
+  if (!ok) { (void)DebugLog_Printf("STORAGE: migration check failed (seq %lu -> %lu)\r\n", (unsigned long)oldSeq, (unsigned long)nr.seq); return false; }
+  (void)DebugLog_Printf("STORAGE: migrated to layout 2: %lu sectors, events %lu (seq %lu), %lu ms\r\n", (unsigned long)copied,
+      (unsigned long)evRing.count, (unsigned long)evRing.seq, (unsigned long)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
   return true;
 }
 
@@ -375,15 +468,18 @@ bool Storage_Init(void)
   sgInit();                         /* chip 2, independent of chip 1 */
   uint8_t id[3];
   if (W25Q128_ReadId(CHIP, id) != W25Q128_OK || id[0] != 0xEFU) { state = ST_STATE_FAULT; return false; }
-  if (!checkFormat(false)) {
+  FmtResult f = checkFormat(false);
+  if (f == FMT_FAIL) {
     if (state != ST_STATE_UNFORMATTED) state = ST_STATE_FAULT;
     return false;
   }
   loadConfig();
+  if (f == FMT_MIGRATE) { evRing.base = EVENT_BASE_V1; evRing.size = EVENT_SIZE_V1; }   /* read the old log until migrated */
   if (!mountAll()) { state = ST_STATE_FAULT; return false; }
   loadEnergy();
-  state = ST_STATE_READY;
-  (void)DebugLog_Printf("STORAGE: ready, events %lu (seq %lu), history %lu, energy %lu mWh, config seq %lu\r\n",
+  state = f == FMT_MIGRATE ? ST_STATE_MIGRATING : ST_STATE_READY;
+  (void)DebugLog_Printf("STORAGE: %s, layout %lu, events %lu (seq %lu), history %lu, energy %lu mWh, config seq %lu\r\n",
+      f == FMT_MIGRATE ? "migration pending" : "ready", (unsigned long)layout,
       (unsigned long)evRing.count, (unsigned long)evRing.seq, (unsigned long)hiRing.count,
       (unsigned long)(restoredUwh / 1000U), (unsigned long)config.seq);
   return true;
@@ -437,7 +533,8 @@ static void handle(QItem *q)
     case Q_CONFIG:
       ok = writeConfig(&q->u.cfg); break;
     case Q_FORMAT:
-      ok = checkFormat(true) && mountAll();
+      evRing.base = EVENT_BASE; evRing.size = EVENT_SIZE;
+      ok = checkFormat(true) == FMT_OK && mountAll();
       if (ok) { taskENTER_CRITICAL(); setDefaults(&config); taskEXIT_CRITICAL(); cfgSlotNext = CFG_A; restoredUwh = savedUwh = 0; state = ST_STATE_READY; }
       break;
   }
@@ -453,6 +550,14 @@ static void storageTask(void *arg)
 {
   (void)arg;
   QItem q;
+  if (state == ST_STATE_MIGRATING) {
+    for (unsigned int attempt = 0; attempt < 2U && state == ST_STATE_MIGRATING; attempt++)
+      if (migrate()) state = ST_STATE_READY;
+    if (state == ST_STATE_MIGRATING) {
+      (void)DebugLog_Printf("STORAGE: migration failed, layout 1 kept; retried at the next boot\r\n");
+      state = ST_STATE_FAULT;
+    }
+  }
   for (;;) {
     if (xQueueReceive(queue, &q, pdMS_TO_TICKS(500)) == pdTRUE) {
       bool surge = q.kind == Q_SURGE || q.kind == Q_SURGE_CK;
@@ -474,7 +579,7 @@ bool Storage_Start(void)
 static void post(QItem *q)
 {
   bool surge = q->kind == Q_SURGE || q->kind == Q_SURGE_CK;
-  if (queue == NULL || (surge ? sgState != ST_STATE_READY : (state != ST_STATE_READY && q->kind != Q_FORMAT))) return;
+  if (queue == NULL || (surge ? sgState != ST_STATE_READY : (!readable() && q->kind != Q_FORMAT))) return;
   if (xQueueSend(queue, q, 0) != pdTRUE) dropped++;
 }
 
@@ -505,7 +610,7 @@ void Storage_CheckpointEnergy(uint64_t energy_uwh)
 
 bool Storage_SetConfig(const StConfig *cfg)
 {
-  if (state != ST_STATE_READY) return false;
+  if (!readable()) return false;
   QItem q; q.kind = Q_CONFIG; q.u.cfg = *cfg;
   if (queue == NULL || xQueueSend(queue, &q, pdMS_TO_TICKS(100)) != pdTRUE) return false;
   return true;
@@ -525,6 +630,7 @@ void Storage_GetStatus(StStatus *out)
 {
   taskENTER_CRITICAL();
   out->state = state; out->event_seq = evRing.seq; out->history_seq = hiRing.seq; out->energy_seq = enRing.seq;
+  out->layout = layout;
   out->history_records = hiRing.count; out->dropped = dropped; out->write_errors = writeErrors;
   out->energy_uwh_saved = savedUwh;
   out->surge_state = sgState; out->surge_seq = sgEvRing.seq; out->surge_ck_seq = sgCkRing.seq;
@@ -532,7 +638,7 @@ void Storage_GetStatus(StStatus *out)
   taskEXIT_CRITICAL();
 }
 
-uint32_t Storage_LastEventSeq(void) { return state == ST_STATE_READY ? evRing.seq : 0U; }
+uint32_t Storage_LastEventSeq(void) { return readable() ? evRing.seq : 0U; }
 
 /* ---- readers -------------------------------------------------------------- */
 static uint8_t readerBuf[SECTOR] __attribute__((section(".ccmbss")));   /* web readers, under lock */
@@ -541,7 +647,7 @@ uint32_t Storage_ReadEvents(StEvent *out, uint32_t max) { return Storage_ReadEve
 
 uint32_t Storage_ReadEventsBefore(uint32_t before_seq, StEvent *out, uint32_t max)
 {
-  if (state != ST_STATE_READY || max == 0U || before_seq == 0U) return 0U;
+  if (!readable() || max == 0U || before_seq == 0U) return 0U;
   xSemaphoreTake(lock, portMAX_DELAY);
   uint32_t n = 0, addr = evRing.pos, expect = evRing.seq;
   if (before_seq <= expect) {
@@ -567,7 +673,8 @@ uint32_t Storage_ReadEventsBefore(uint32_t before_seq, StEvent *out, uint32_t ma
 
 uint32_t Storage_ReadHistory(uint32_t from_rtc_s, StHistoryFn fn, void *ctx)
 {
-  if (state != ST_STATE_READY || hiRing.seq == 0U) return 0U;
+  if (!readable() || hiRing.seq == 0U) return 0U;
+
   xSemaphoreTake(lock, portMAX_DELAY);
   uint32_t sectors = hiRing.size / SECTOR, perSec = SECTOR / hiRing.rec;
   uint32_t head = (hiRing.pos - hiRing.base) / SECTOR;          /* sector being written */
