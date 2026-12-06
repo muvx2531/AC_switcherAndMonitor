@@ -1,4 +1,4 @@
-# Surge detection: design (อนุมัติ D1–D7 แล้ว 2026-12-05)
+# Surge detection: design (อนุมัติ D1–D8 แล้ว, D8 2026-12-06)
 
 สถานะ: **design อนุมัติแล้ว** (2026-12-05) · ยังไม่มี code · เริ่มที่ phase S1
 อ้างอิง: `F:\SmartSwitch\SURGE_DETECTION_SPEC.md` (spec ต้นแบบ ใช้เป็นไอเดีย ไม่ใช่ข้อกำหนด),
@@ -170,16 +170,41 @@ MOV บัดกรีติดบอร์ด ดังนั้น MOV stress 
 | สถานะ `board_wear` | เงื่อนไข (ต่อ MOV ตัวใดตัวหนึ่ง, config ได้) | ผล |
 |---|---|---|
 | `OK` | ต่ำกว่า WARN | — |
-| `WARN` | ≥ 50 % ของ limit | หน้าเว็บแถบเหลือง, event `SURGE_WEAR` |
-| `REPLACE_BOARD` | Level 4 ≥ **20** หรือ Level 3 ≥ **100** | หน้าเว็บแถบแดง, OLED, event `SURGE_WEAR`, remote status + event |
+| `WARN` | wear index ≥ **50 %** (D8) | หน้าเว็บแถบเหลือง, event `SURGE_WEAR` |
+| `REPLACE_BOARD` | wear index ≥ **100 %** (D8) | หน้าเว็บแถบแดง, OLED, event `SURGE_WEAR`, remote status + event |
 
 - นับเฉพาะ `surge` (ไม่นับ `switching`) แยกต่อ MOV ตาม origin (ข้อ 5)
-- **ค่า limit 20 / 100 เป็นค่าสมมติตั้งต้น** เพราะบอร์ดวัดกระแสผ่าน MOV ไม่ได้ (เห็นแค่แรงดันที่ clip 501 V)
+- (เดิม: Level 4 ≥ 20 หรือ Level 3 ≥ 100 ถูกแทนด้วย wear index ตาม D8 ข้างล่าง ยังแสดงจำนวน L3/L4 บนเว็บเหมือนเดิม)
+- **ค่าเกณฑ์ทั้งหมดเป็นค่าสมมติตั้งต้น** เพราะบอร์ดวัดกระแสผ่าน MOV ไม่ได้ (เห็นแค่แรงดันที่ clip 501 V)
   แต่ datasheet ใช้กระแสเป็นเกณฑ์ จึงต้องปรับจากข้อมูลจริงในสนาม
 - สถานะเป็น latch: ลดลงไม่ได้ (ไม่มี reset ตาม D5) ถ้าแก้ limit สถานะจะถูกคำนวณใหม่จาก counter
 - แค่แจ้งเตือน **ไม่ไปยุ่งกับรีเลย์**
 - ข้อจำกัด: TMOV20RP275E มี thermal fuse ในตัว ถ้า fuse ขาด MOV จะหลุดออกจากวงจรโดยไม่มีสัญญาณ
   บอร์ดตรวจไม่ได้ (ต้องแก้ hardware ถ้าอยากรู้ ถือเป็นเรื่องของบอร์ด rev ถัดไป)
+
+
+#### Wear index ถ่วงน้ำหนักด้วย t_clip (D8, อนุมัติ 2026-12-06)
+
+MOV สึกตาม**กระแสต่อพัลส์ × จำนวนพัลส์** (กราฟ pulse rating ใน datasheet: พัลส์เล็กทนได้มากครั้ง,
+พัลส์ใหญ่ทนได้น้อยครั้ง) บอร์ดวัดกระแสไม่ได้ จึงใช้ **t_clip** (เวลาที่อยู่เหนือ ~495 V ซึ่งเป็นช่วงที่ MOV นำกระแส)
+เป็นตัวแทนขนาดพัลส์ แล้วสมมติกรณีแย่สุดของแต่ละช่วง:
+
+| ช่วง | เงื่อนไข | กระแสที่สมมติ (8/20) | จำนวนพัลส์ที่ทนได้ N | น้ำหนักต่อ event = 1/N |
+|---|---|---|---|---|
+| W0 | ไม่ clip (t_over เท่านั้น) | MOV แทบไม่นำ | — | 0 |
+| W1 | t_clip < 20 µs | ≤ 100 A | ค่าจาก datasheet | 1/N1 |
+| W2 | 20–50 µs | ≤ 1 kA | ค่าจาก datasheet | 1/N2 |
+| W3 | 50–200 µs | ≤ 5 kA | ค่าจาก datasheet | 1/N3 |
+| W4 | > 200 µs | ~ I_max | 1 | 1 |
+
+- **wear index ต่อ MOV** = Σ น้ำหนักของ `surge` event ที่ MOV นั้นรับ (ตาม origin ข้อ 5) × 100 %
+- ขอบช่วง t_clip และค่า N ทั้งหมดเป็น **placeholder**: N อ่านจากกราฟ pulse rating ของ TMOV20RP275E
+  ส่วนความสัมพันธ์ t_clip → กระแส ต้อง **calibrate ด้วย surge generator ใน S4** (ฉีด combination wave ที่รู้ค่า)
+- ความแม่นระดับ **order of magnitude** ใช้เป็นสัญญาณเตือนแบบระมัดระวัง (ตั้งใจให้เตือนก่อนของจริง) ไม่ใช่ % อายุที่แท้จริง
+- `cm_suspect` และ `switching` ไม่ถูกนับ · เก็บ t_over/t_clip ดิบทุก event อยู่แล้ว ถ้าตารางเปลี่ยน
+  wear index คำนวณใหม่ย้อนหลังได้ (สถานะยัง latch ตาม D5)
+- ข้อจำกัดของรุ่น 1 (สรุป): วัดแรงดันได้ถึง ~500 V, กระแส MOV วัดไม่ได้, กระแสรั่วของ MOV ที่เสื่อม (µA → mA)
+  ต่ำกว่า noise ของ CT (~13 mA), thermal fuse ขาดตรวจไม่ได้, CM ได้แค่ `cm_suspect`
 
 ### 5.2 Common mode: `cm_suspect` (D7, อนุมัติ 2026-12-05)
 
@@ -291,7 +316,7 @@ Migration ต้องทำใน storage task **หลังบูต** (state
 | S1 | Acquisition fast stream + decimate (TIM8, 15 cycles), พฤติกรรมเดิมต้องไม่เปลี่ยน | เทียบ RMS/THD/P/f กับ 0.9.x, ทดสอบ DMA stop, FOTA upload ระหว่างวัด |
 | S2 | Surge detector + guard + classification + RAM counters + API/web | 24 h ไม่มี false trigger · ฉีด sample ปลอมผ่าน debug hook · ปิด/เปิดพัดลม 70 W ด้วยสวิตช์ของมันเอง (ต้องได้ `load_side`) · ถอด/เสียบ AMC rail (ต้องไม่มี event) |
 | S3 | Storage: surge บน chip 2 (counters A/B + event ring), chip 1 layout v2 + migration, rate limit, remote event | ไฟดับ/WDT reset/STFORMAT/FOTA แล้ว counter ต้องอยู่ครบ · migrate จากบอร์ด 0.9.0 + ตัดไฟระหว่าง migrate |
-| S4 | ปรับ Level และเกณฑ์ `cm_suspect` จากข้อมูลจริง | ถ้ามี surge generator: 1 kV / 2 kV 1.2/50 µs L–N และ L/N–PE (common mode) · วัดการตอบสนองของ CT ต่อพัลส์ |
+| S4 | ปรับ Level, เกณฑ์ `cm_suspect` และตาราง wear index (t_clip → กระแส) จากข้อมูลจริง | ถ้ามี surge generator: 1 kV / 2 kV 1.2/50 µs L–N และ L/N–PE (common mode) · วัดการตอบสนองของ CT ต่อพัลส์ |
 
 ---
 
@@ -312,6 +337,7 @@ Migration ต้องทำใน storage task **หลังบูต** (state
 5. ✅ **D5 Counter reset** (2026-12-05): **ไม่มี reset เลย** MOV บัดกรีติดบอร์ด ถึงเกณฑ์ = เปลี่ยนทั้งบอร์ด (ข้อ 7)
 6. ✅ **D6 Remote** (อนุมัติ 2026-12-05): event `SURGE` + `SURGE_WEAR` และ `acq.surge` ใน status ให้ RPi เก็บประวัติของ site ไว้ต่อเนื่องแม้บอร์ดจะถูกเปลี่ยน (อัปเดต remote-link-protocol.md ใน S3 แล้วแจ้งทีม RPi)
 7. ✅ **D7 Common mode** (อนุมัติ 2026-12-05): event type `cm_suspect` จากหลักฐานทางอ้อม (ON+OFF line พร้อมกัน, CT spike, DIAG) ทำใน S2 จูนใน S4 ไม่นับเข้า MOV stress (ข้อ 5.2) · ฮาร์ดแวร์รุ่นถัดไป: เพิ่ม AMC3330 วัด N–PE
+8. ✅ **D8 Wear index** (อนุมัติ 2026-12-06): `board_wear` ใช้ wear index ถ่วงน้ำหนักด้วย t_clip แทนการนับ L3/L4 (ข้อ 5.1) ตาราง placeholder, calibrate ใน S4
 
 ## 11. เอกสารอื่นที่ต้องอัปเดตตาม
 - `SmartSwitch_DesignDoc/02_Hardware_Blocks/05_AC_Voltage_AMC3330.md`: divider ยังเป็น 6 × 499k + 7.5k (ต้องเป็น 4 × 499k + 4.99k ตาม schematic) และเพิ่ม τ ของ input filter
