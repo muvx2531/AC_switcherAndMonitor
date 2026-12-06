@@ -102,6 +102,31 @@ or driver state; the page labels raw values and does not interpret polarity.
 | `net.*` | CycloneTCP interface + PHY probe | `mode` becomes `dhcp` when the DHCP lease is used |
 | `sys.*` | `xPortGetFreeHeapSize`, `xPortGetMinimumEverFreeHeapSize`, `uxTaskGetSystemState`, `DebugLog_GetStats` | `stack_free` in words |
 
+### Surge fields (fw ≥ 0.11.0; storage since 0.12.0)
+
+`surge` block (docs/surge-detection-design.md, docs/surge-s2-detector.md, docs/surge-s3-storage.md):
+
+| Field | Notes |
+|---|---|
+| `enabled`, `lines` | detector running; bit mask of watched lines (AMC fitted, rail settled, DIAG high) |
+| `blind`, `blind_s` | every output OFF (mains surges not visible); total blind seconds |
+| `total`, `switching`, `cm_suspect` | lifetime counts (never reset, D5); self-test events are not counted |
+| `ignored`, `lost`, `collapsed` | stuck/forced or CT spikes at an AC dip; ISR queue overflow; counted but not stored one by one (rate limit 20/min/line) |
+| `by_line[4][4]`, `by_line_switching[4][4]` | count per line (CH1..CH4) and level (L1..L4) |
+| `mov[5]` | `{name, l3, l4, wear_ppm}` for R120 (input), R102, R107, R113, R119; 1,000,000 ppm = 100 % |
+| `board_wear` | `OK` / `WARN` (50 %) / `REPLACE_BOARD` (100 %), latched |
+| `seq`, `store`, `restored` | newest surge event seq; chip 2 partition state; counters loaded from flash at boot |
+| `last` | newest event (same object as in `/api/surge`) or `null` |
+
+`storage.layout` (2 since 0.12.2) and `storage.surge` `{state, event_seq, checkpoint_seq, write_errors}`.
+
+`GET /api/surge[?n=N][&before=SEQ]` (login not needed, like `/api/status`):
+`{"rtc_s", "uptime_ms", "last_seq", "events":[{seq, rtc_s, up_ms, type, origin, level, lines, negative,
+on, movs, cm, peak_dv, t_over_us, t_clip_us, wear_ppm, collapsed}]}`, newest first. Without `before`:
+the RAM list (16, filled from flash at boot). With `before`: flash chip 2, up to 50 events with
+seq < `before`. `type` = `surge` / `switching` / `cm_suspect` / `test` / `collapsed`.
+
+
 ## Firmware implementation (Phase 0.5, branch `feature/status-web`)
 
 Built in Debug and Release with 0 errors / 0 warnings on 2026-11-23.

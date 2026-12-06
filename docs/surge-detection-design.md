@@ -327,6 +327,8 @@ Migration ต้องทำใน storage task **หลังบูต** (state
 | S2 | ไม่บังคับ แต่ควรเพิ่ม | tester ข้าม field ที่ไม่รู้จักอยู่แล้ว · เพิ่ม `surge_quiet` (ระหว่าง soak ต้องไม่มี `surge`) และตรวจว่า event ที่เกิดช่วง relay test เป็น `switching` ทั้งหมด |
 | S3 | **ต้องแก้** | `storage_ready`: ยอมรับ `MIGRATING` แล้วรอจน `READY` (ตอนนี้รอแค่ 15 s) · เพิ่มเช็ค layout = 2, `event_seq` ไม่ลดลงเทียบกับรายงานครั้งก่อนของ UID เดียวกัน, surge storage (chip 2) `READY` · boot log regex รู้จักบรรทัด migrate · `sim.py` เพิ่ม field ใหม่และ fault แบบ `MIGRATING` / surge `UNFORMATTED` · WORK-INSTRUCTION อัปเดต |
 
+สถานะ (2026-12-06): S1 และ S2 ทดสอบบน bench แล้ว S3 ทำแล้วใน 0.12.0–0.12.2 (ดู `surge-s3-storage.md`) เหลือ PQ รายชั่วโมง, tester รันจริง และ soak 24 ชม.
+
 ## 10. การตัดสินใจ
 
 1. ✅ **D1 ADC** (อนุมัติ 2026-12-05): fast stream 128 kHz (TIM8, 15 cycles) + decimate ×20 + software detection (ข้อ 2),

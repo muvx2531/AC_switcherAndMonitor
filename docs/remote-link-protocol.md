@@ -126,6 +126,8 @@ proof ของบอร์ด = hex( HMAC_SHA256(key, "SSW1-BOARD:" + nonce_rpi
 | `CONFIG` | `remote` | ค่าตั้งของบอร์ดเปลี่ยน (`remote: true` = ค่าตั้ง remote link) |
 | `FORMAT` | — | storage ถูก format |
 | `FIRMWARE` | `state`, `result`, `version` | ขั้นตอนและผลการ update firmware: `result` = `NONE`, `COMMITTED`, `ROLLED_BACK`, `INSTALL_FAILED`, `RESTORED`, `REPAIRED` |
+| `SURGE` | `surge_seq16`, `kind`, `origin`, `level`, `lines`, `negative`, `on`, `movs`, `cm`, `peak_v_x10` หรือ `collapsed`, `t_over_us`, `t_clip_us` | ตรวจพบ surge (fw ≥ 0.12.0) `kind` = `surge` / `switching` (จากการสั่งรีเลย์) / `cm_suspect` (สงสัย common mode) / `test` (self-test ในโรงงาน **ไม่นับ**) / `collapsed` (เกิน 20 ครั้ง/นาที/ช่อง: จำนวนที่ไม่ได้บันทึกแยกอยู่ใน `collapsed` แต่นับในตัวนับครบ) `origin` = `incoming` / `load_side` / `unknown`, `level` 1–4 (0 = CT spike หรือ collapsed), `lines`/`on` = รายการช่อง, `peak_v_x10` ≈ 4950 แปลว่าแรงดัน clip (เกินที่วัดได้) `surge_seq16` = 16 บิตล่างของเลข surge บนบอร์ด ข้อมูลเต็มขอได้จาก `GET /api/surge` ของบอร์ด |
+| `SURGE_WEAR` | `board_wear`, `worst_ppm`, `mov` | ระดับการสึกของ MOV ขึ้น (`WARN` 50 %, `REPLACE_BOARD` 100 %; ไม่มีการ reset) **`REPLACE_BOARD` = ต้องเปลี่ยนบอร์ด** |
 
 event ชนิดที่บอร์ดรุ่นใหม่กว่าอาจเพิ่มเข้ามาจะมี `type` ที่ไม่อยู่ในตารางนี้ ให้เก็บหรือข้ามไป อย่าถือเป็น error
 
@@ -271,7 +273,13 @@ event ชนิดที่บอร์ดรุ่นใหม่กว่า�
 | `acq.pq.ct_reversed` | bool | CT ใส่กลับด้าน |
 | `sys.reset_cause`, `sys.reset_count` | string, count | สาเหตุการรีสตาร์ทล่าสุด |
 | `sys.safe_mode` | bool | บอร์ดรีสตาร์ทซ้ำบ่อยจนเข้า safe mode ต้องมีคนตรวจ |
-| `storage.state` | `READY` / อื่นๆ | flash เก็บข้อมูลทำงานปกติ |
+| `storage.state` | `READY` / อื่นๆ | flash เก็บข้อมูลทำงานปกติ (`MIGRATING` ไม่กี่วินาทีหลังบูตแรกของ fw 0.12.2 ขึ้นไป) |
+| `surge.total`, `surge.switching`, `surge.cm_suspect` | count | จำนวน surge / switching transient / สงสัย common mode ตลอดอายุบอร์ด (ไม่ reset, fw ≥ 0.12.0) |
+| `surge.by_line[4][4]` | count | surge ต่อช่อง × level 1–4 |
+| `surge.board_wear` | `OK`/`WARN`/`REPLACE_BOARD` | การสึกของ MOV บนบอร์ด (ประมาณการ ตาราง placeholder จนกว่าจะ calibrate) |
+| `surge.mov[5]` | `name`, `l3`, `l4`, `wear_ppm` | MOV แต่ละตัว (R120 = ด้านเข้า) `wear_ppm` 1,000,000 = 100 % |
+| `surge.blind`, `surge.enabled`, `surge.store` | bool, bool, string | ทุกช่อง OFF (มองไม่เห็น surge จาก mains) / ตัวตรวจทำงาน / ที่เก็บบน flash chip 2 (`READY` ปกติ) |
+
 | `time.valid`, `time.unix` | bool, s | บอร์ดได้เวลาจาก RPi แล้วหรือยัง, เวลาปัจจุบัน |
 | `remote.*` | | สถานะ remote link ที่บอร์ดเห็น (`state`, `peer`, `connected_s`, `commands`, `rejected`, ค่าตั้ง) ไม่มี key |
 
