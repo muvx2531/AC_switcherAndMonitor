@@ -63,4 +63,19 @@ check, 90 s soak. **PASS, no fails, no warnings.** Relay OFF/ON on all four chan
 AC 229.6–230.1 V at 50.038 Hz, CT 572 mA / P 65.8 W / PF 0.50, battery 6678 mV, watchdog gap
 201 ms, soak 45/45 polls with no restart.
 
-Not done yet: 24 h soak.
+## Soak attempt 1, 2026-12-05 18:02 -> 12-06 10:26 (fan unplugged, 220 V + 24 V on) — not valid
+
+The event log shows four watchdog resets (reset cause PIN, uptime from 0) overnight: 20:45, 21:15,
+01:34 and 08:18. The ST-LINK V3 (which is also the COM3 debug UART) stayed connected to the board
+while the laptop was switched off and taken away. Bench checks on 12-06:
+
+- Cutting the 220 V AC (several times, 24 V on): an `INTERRUPTION` event, **no reset**.
+- Unplugging the ST-LINK USB from the laptop and plugging it back, twice: **one PIN reset per
+  cycle** (10:46:47 and 10:48:15), the same pattern as at 10:26, when the laptop was switched on.
+
+So an ST-LINK whose USB side changes power resets the board through NRST. The overnight resets
+are most likely the same thing (an unpowered ST-LINK on NRST), but that isn't proven. Repeat
+the soak with the ST-LINK cable removed **at the board** and judge it from the event log
+(no BOOT event after the start).
+
+Not done yet: 24 h soak (attempt 2).
