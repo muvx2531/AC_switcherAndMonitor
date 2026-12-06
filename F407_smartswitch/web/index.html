@@ -122,9 +122,9 @@ canvas{width:100%;height:150px;display:block}
         <p class="note">Live: 1 s points kept by this browser while the page is open. 24 h / 7 d / 30 d: stored on the board's flash (1-minute records, about 90 days), averaged into 1, 10 or 30-minute points; times follow the board RTC. Voltage band = min/max half-cycle RMS; dashed lines = sag 207 V / swell 253 V.</p></div>
       <div class="card"><h2>Waveform, one cycle <span class="sub" id="wave-note"></span></h2><canvas id="c-wave" style="height:200px"></canvas>
         <p class="note"><i class="key" style="background:var(--info)"></i>Voltage (left axis) <i class="key" style="background:var(--warn)"></i>Current (right axis), refreshed every 2 s.</p>
-        <h2 style="margin-top:14px">Voltage harmonics (% of fundamental)</h2><canvas id="c-hv" style="height:110px"></canvas>
-        <h2 style="margin-top:10px">Current harmonics (% of fundamental)</h2><canvas id="c-hi" style="height:110px"></canvas>
-        <p class="note">Harmonics 2-25; odd harmonics in colour. Current harmonics need at least 0.1 A.</p></div>
+        <h2 style="margin-top:14px">Voltage harmonics (% of fundamental) <span class="sub" id="hv-h1" style="text-transform:none;letter-spacing:0"></span></h2><canvas id="c-hv" style="height:124px"></canvas>
+        <h2 style="margin-top:10px">Current harmonics (% of fundamental) <span class="sub" id="hi-h1" style="text-transform:none;letter-spacing:0"></span></h2><canvas id="c-hi" style="height:124px"></canvas>
+        <p class="note">Bars are harmonic orders 2–25 (order × mains frequency = 100–1250 Hz at 50 Hz), as % of the fundamental (h1, shown in each title; h1 itself is always 100 %). Odd orders in colour, even orders grey. Current harmonics need at least 0.1 A.</p></div>
     </div>
   </section>
   <section class="view" id="v-relays" hidden>
@@ -690,17 +690,26 @@ function lineChart(c, o) {
   });
   g.restore();
 }
-function barChart(c, vals, minMax, color) {
-  const p = prep(c); if (!p) return; const { g, w, h } = p, L = 34, B = 14, T = 4, pw = w - L - 4, ph = h - B - T;
+function barChart(c, vals, minMax, color, f1) {
+  /* Harmonic orders 2..n+1, % of fundamental. Two label rows: order, and Hz (order x f1). */
+  const p = prep(c); if (!p) return; const { g, w, h } = p, L = 34, B = 26, T = 4, pw = w - L - 4, ph = h - B - T;
   if (!vals) { g.fillStyle = cv("--muted"); g.textAlign = "center"; g.fillText("not available", w / 2, h / 2); return; }
-  const mx = Math.max(minMax, ...vals) * 1.1, bw = pw / vals.length;
+  const mx = Math.max(minMax, ...vals) * 1.1, bw = pw / vals.length, every = bw >= 22 ? 1 : bw >= 17 ? 2 : 3;
   g.strokeStyle = cv("--line"); g.fillStyle = cv("--muted"); g.textAlign = "right"; g.textBaseline = "middle";
-  for (let k = 0; k <= 2; k++) { const v = mx * k / 2, y = T + ph * (1 - k / 2); g.beginPath(); g.moveTo(L, y); g.lineTo(L + pw, y); g.stroke(); g.fillText(v.toFixed(v < 10 ? 1 : 0), L - 4, y); }
-  g.textAlign = "center"; g.textBaseline = "top";
+  for (let k = 0; k <= 2; k++) {
+    const v = mx * k / 2, y = T + ph * (1 - k / 2); g.beginPath(); g.moveTo(L, y); g.lineTo(L + pw, y); g.stroke();
+    g.textBaseline = k ? "middle" : "bottom"; g.fillText(v.toFixed(v < 10 ? 1 : 0), L - 4, y);   /* 0 sits above the axis labels */
+  }
+  g.textAlign = "right"; g.textBaseline = "top"; g.fillText("h", L - 4, T + ph + 2);
+  g.font = "9px system-ui,sans-serif"; g.fillText("Hz", L - 4, T + ph + 14);
+  g.textAlign = "center";
   vals.forEach((v, k) => {
     const hn = k + 2, x = L + k * bw, bh = ph * v / mx;
     g.fillStyle = hn % 2 ? color : cv("--muted"); g.fillRect(x + 1, T + ph - bh, Math.max(1, bw - 2), bh);
-    if (hn % 2 && (hn <= 15 || hn % 4 === 1)) { g.fillStyle = cv("--muted"); g.fillText(hn, x + bw / 2, T + ph + 2); }
+    if ((hn - 2) % every) return;
+    g.fillStyle = cv("--muted");
+    g.font = "11px system-ui,sans-serif"; g.fillText(hn, x + bw / 2, T + ph + 2);
+    g.font = "9px system-ui,sans-serif"; g.fillText(Math.round(hn * f1), x + bw / 2, T + ph + 14);
   });
 }
 function waveChart(c, wv) {
@@ -815,8 +824,16 @@ async function refreshQuality(d) {
   const p = d.acq && d.acq.pq;
   waveChart($("c-wave"), Q.wave);
   $("wave-note").textContent = Q.wave && Q.wave.ref_line >= 0 ? "line " + (Q.wave.ref_line + 1) + ", " + (Q.wave.fs_mhz / 1e6).toFixed(2) + " kS/s" : "";
-  barChart($("c-hv"), p && p.v_h_x10 ? p.v_h_x10.map(v => v / 10) : null, 1, cv("--info"));
-  barChart($("c-hi"), p && p.i_h_x10 ? p.i_h_x10.map(v => v / 10) : null, 10, cv("--warn"));
+  const f1 = p && p.freq_mhz ? p.freq_mhz / 1000 : 50, a = d.acq;
+  const vRef = p && p.ref_line >= 0 && a.ac[p.ref_line].state === "VALID" ? a.ac[p.ref_line].v_x10 / 10 : null;
+  const iRms = a && a.ct && a.ct.state === "VALID" ? a.ct.ma / 1000 : null;
+  /* Fundamental from RMS and THD (THD-F over h2..h25, so slightly high when there is content above h25). */
+  const fund = (rms, thdX10) => rms == null || thdX10 == null ? null : rms / Math.sqrt(1 + (thdX10 / 1000) ** 2);
+  const v1 = p && p.v_h_x10 ? fund(vRef, p.v_thd_x10) : null, i1 = p && p.i_h_x10 ? fund(iRms, p.i_thd_x10) : null;
+  $("hv-h1").textContent = v1 == null ? "" : `h1 ${f1.toFixed(2)} Hz ≈ ${v1.toFixed(1)} V · THD ${(p.v_thd_x10 / 10).toFixed(1)} %`;
+  $("hi-h1").textContent = i1 == null ? "" : `h1 ≈ ${i1.toFixed(2)} A · THD ${(p.i_thd_x10 / 10).toFixed(1)} %`;
+  barChart($("c-hv"), p && p.v_h_x10 ? p.v_h_x10.map(v => v / 10) : null, 1, cv("--info"), f1);
+  barChart($("c-hi"), p && p.i_h_x10 ? p.i_h_x10.map(v => v / 10) : null, 10, cv("--warn"), f1);
 }
 document.getElementById("qrange").onclick = e => {
   const b = e.target.closest("button[data-r]"); if (!b) return;
