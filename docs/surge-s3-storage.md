@@ -69,11 +69,12 @@ data on chip 2 is kept.
 | Full power cut (24 V + AC, ~10 s) | reset cause POWER_ON, `restored: true`, seq 2, events intact | ✅ |
 | 0.12.2 migration from layout 1 | 191 events, 2 sectors in 3.4 s, seq continues (191 -> 193), config / energy / history kept, boot watchdog gap 201 ms | ✅ |
 | Tester (simulator): `migrating`, `migrate_fail`, `surge_unformatted` faults | PASS after waiting / FAIL with the reason / FAIL | ✅ |
+| Tester full run on hardware, `--release 0.12.2` (report `0281B4376489_20261206-131504`) | **PASS**, no fails: ST-LINK flash, relay OFF/ON all 4, cold power cycle, 120 s soak. `storage_ready`: layout 2, surge READY seq 2. Surge data kept through flash + power cycle (`restored: true`). The relay test made no surge events (no CT spike). heap_min 5096 (0.10.1 tester run: 11376; watch it in the soak) | ✅ |
 
 Not tested yet: power cut **during** a migration (needs a layout 1 board with a large log: the
 copy takes ~4 s per 1,000 events). Rate limit and `collapsed` records were checked by code review
 only. A storage write during a FOTA upload (same SPI bus) has not been tested either. Also still
-to do: the hourly history writer, the tester full run on hardware, and the 24 h soak.
+to do: the hourly history writer and the 24 h soak.
 
 ## Tester (`Production/tester`, not in git)
 
