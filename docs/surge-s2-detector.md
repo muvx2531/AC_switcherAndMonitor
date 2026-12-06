@@ -6,7 +6,7 @@ sections 3–5 (D2–D8). S2 keeps everything in RAM; S3 adds flash chip 2 stora
 ## Firmware
 
 | Part | Where |
-|---|---|---|
+|---|---|
 | Per-fast-sample detector (400 V threshold, hold 10 ms, stuck 2 ms, max 1 s), CT-only spike | `acquisition.c` `surgeHalf()` (DMA interrupt, O2) |
 | Enable mask (AMC fitted, rail on + 1 s, DIAG high per line), record queue, CT-spike dip filter | `acquisition.c` `surgeService()` |
 | Classification (surge / switching / cm_suspect / test), origin, level, MOV charging, wear (D8) | `surge.c` |
