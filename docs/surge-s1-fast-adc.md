@@ -78,4 +78,12 @@ are most likely the same thing (an unpowered ST-LINK on NRST), but that isn't pr
 the soak with the ST-LINK cable removed **at the board** and judge it from the event log
 (no BOOT event after the start).
 
-Not done yet: 24 h soak (attempt 2).
+Soak attempt 2 started 2026-12-06 10:50 on 0.10.1, ST-LINK removed at the board (event_seq 116).
+
+## 0.10.2 (web only, 2026-12-06)
+
+Quality tab harmonic charts: every order 2–25 labelled, a second axis row in Hz (order × measured
+frequency), and h1 (≈ RMS / sqrt(1 + THD²)) with THD in each chart title. No firmware logic change.
+Install after soak attempt 2 ends (installing reboots the board).
+
+Not done yet: 24 h soak (attempt 2), then install 0.10.2 and check the Quality tab.
