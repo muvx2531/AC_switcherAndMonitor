@@ -1,4 +1,5 @@
 #include "storage.h"
+#include "surge.h"
 #include "w25q128.h"
 #include "boot.h"
 #include "debug_log.h"
@@ -26,6 +27,16 @@
 #define LAYOUT_VERSION  1U
 #define CFG_MAGIC       0x47464353UL      /* "SCFG" */
 #define BLANK32         0xFFFFFFFFUL
+/* surge partition on chip 2 (design 7.1) */
+#define SG_CHIP         W25Q128_CHIP_2
+#define SG_SUPER        0x300000UL
+#define SG_CK_BASE      0x301000UL
+#define SG_CK_SIZE      0x010000UL
+#define SG_EV_BASE      0x320000UL
+#define SG_EV_SIZE      0x100000UL
+#define SG_END          0x420000UL
+#define SG_MAGIC        0x47535353UL      /* "SSSG" */
+#define SG_VERSION      1U
 #define QUEUE_LEN       24U
 
 /* ---- CRC-32 (IEEE, nibble table) ----------------------------------------- */
@@ -54,6 +65,14 @@ typedef struct { uint32_t magic; uint32_t seq; uint8_t amc; uint8_t rsv; int16_t
 #define CFG2_MAGIC      0x32464353UL      /* "SCF2" */
 _Static_assert(sizeof(CfgRec2) == 104, "CfgRec2 size");
 
+/* surge partition records */
+typedef struct { uint32_t seq; uint32_t rtc_s; uint32_t up_ms;
+                 uint8_t type, origin, level, mask, negative, on, movs, cm;
+                 uint16_t peak_dv, t_over_us, t_clip_us, collapsed; uint32_t crc; } SgEvRec;   /* 32 B */
+typedef struct { uint32_t seq; SurgeCounters c; uint8_t pad[256 - 8 - sizeof(SurgeCounters)];
+                 uint32_t crc; } SgCkRec;                                                      /* 256 B */
+_Static_assert(sizeof(SgEvRec) == 32, "SgEvRec size");
+_Static_assert(sizeof(SgCkRec) == 256, "SgCkRec size");
 _Static_assert(sizeof(EventRec) == 32, "EventRec size");
 _Static_assert(sizeof(HistRec) == 32, "HistRec size");
 _Static_assert(sizeof(SuperRec) == 32, "SuperRec size");
@@ -65,11 +84,14 @@ typedef struct {
   uint32_t pos;                  /* next write address */
   uint32_t seq;                  /* last written sequence (0 = none) */
   uint32_t count;                /* valid records (approximate after wrap: full sectors) */
+  W25Q128_Chip chip;             /* 0 = chip 1 */
 } Ring;
 
 static Ring evRing = { EVENT_BASE, EVENT_SIZE, sizeof(EventRec), 0, 0, 0 };
 static Ring hiRing = { HIST_BASE, HIST_SIZE, sizeof(HistRec), 0, 0, 0 };
 static Ring enRing = { ENERGY_BASE, ENERGY_SIZE, sizeof(EnergyRec), 0, 0, 0 };
+static Ring sgEvRing = { SG_EV_BASE, SG_EV_SIZE, sizeof(SgEvRec), 0, 0, 0, SG_CHIP };
+static Ring sgCkRing = { SG_CK_BASE, SG_CK_SIZE, sizeof(SgCkRec), 0, 0, 0, SG_CHIP };
 
 static uint8_t rbuf[SECTOR] __attribute__((section(".ccmbss")));   /* storage task / init only */
 static uint8_t wbuf[256];                                            /* program source (SRAM) */
@@ -91,9 +113,9 @@ static uint32_t recSeq(const uint8_t *r) { uint32_t s; memcpy(&s, r, 4); return 
 static bool ringMount(Ring *g)
 {
   uint32_t bestSeq = 0, bestSec = BLANK32, sectors = g->size / SECTOR, validSectors = 0;
-  uint8_t r[32];
+  uint8_t *r = rbuf;                             /* first record of each sector (up to 256 B) */
   for (uint32_t s = 0; s < sectors; s++) {
-    if (W25Q128_Read(CHIP, g->base + s * SECTOR, r, g->rec) != W25Q128_OK) return false;
+    if (W25Q128_Read(g->chip, g->base + s * SECTOR, r, g->rec) != W25Q128_OK) return false;
     if (recValid(r, g->rec)) {
       validSectors++;
       if (recSeq(r) > bestSeq) { bestSeq = recSeq(r); bestSec = s; }
@@ -102,7 +124,7 @@ static bool ringMount(Ring *g)
   }
   if (bestSec == BLANK32) { g->pos = g->base; g->seq = 0; g->count = 0; return true; }
   uint32_t secAddr = g->base + bestSec * SECTOR;
-  if (W25Q128_Read(CHIP, secAddr, rbuf, SECTOR) != W25Q128_OK) return false;
+  if (W25Q128_Read(g->chip, secAddr, rbuf, SECTOR) != W25Q128_OK) return false;
   uint32_t perSec = SECTOR / g->rec, k = 0;
   while (k < perSec && recValid(&rbuf[k * g->rec], g->rec) && recSeq(&rbuf[k * g->rec]) >= bestSeq) {
     g->seq = recSeq(&rbuf[k * g->rec]); k++;
@@ -116,14 +138,17 @@ static bool ringMount(Ring *g)
 static bool ringAppend(Ring *g, const void *data)
 {
   if ((g->pos % SECTOR) == 0U) {
-    if (W25Q128_EraseSector(CHIP, g->pos) != W25Q128_OK) return false;
+    if (W25Q128_EraseSector(g->chip, g->pos) != W25Q128_OK) return false;
     uint32_t perSec = SECTOR / g->rec;
     if (g->count >= g->size / g->rec - perSec) g->count -= perSec;   /* oldest sector reused */
   }
   memcpy(wbuf, data, g->rec);
-  if (W25Q128_ProgramPage(CHIP, g->pos, wbuf, g->rec) != W25Q128_OK) return false;
+  if (W25Q128_ProgramPage(g->chip, g->pos, wbuf, g->rec) != W25Q128_OK) return false;
   uint8_t v[32];
-  if (W25Q128_Read(CHIP, g->pos, v, g->rec) != W25Q128_OK || memcmp(v, data, g->rec) != 0) return false;
+  for (uint32_t off = 0; off < g->rec; off += sizeof(v)) {
+    uint32_t n = g->rec - off < sizeof(v) ? g->rec - off : sizeof(v);
+    if (W25Q128_Read(g->chip, g->pos + off, v, n) != W25Q128_OK || memcmp(v, (const uint8_t *)data + off, n) != 0) return false;
+  }
   memcpy(&g->seq, data, 4);
   g->pos += g->rec;
   if (g->pos >= g->base + g->size) g->pos = g->base;
@@ -132,11 +157,12 @@ static bool ringAppend(Ring *g, const void *data)
 }
 
 /* ---- state ---------------------------------------------------------------- */
-typedef enum { Q_EVENT, Q_MINUTE, Q_ENERGY, Q_CONFIG, Q_FORMAT } QKind;
+typedef enum { Q_EVENT, Q_MINUTE, Q_ENERGY, Q_CONFIG, Q_FORMAT, Q_SURGE, Q_SURGE_CK } QKind;
 typedef struct {
   uint8_t kind;
   union {
     EventRec ev;
+    SurgeEvent sg;
     HistRec hi;
     uint64_t uwh;
     StConfig cfg;
@@ -158,6 +184,9 @@ static StConfig config = { .seq = 0, .amc_fitted = 0xFF, .ct_phase_cdeg = 0,
 static uint32_t cfgSlotNext = CFG_A;
 static uint64_t restoredUwh, savedUwh;
 static volatile uint32_t dropped, writeErrors;
+static volatile StState sgState = ST_STATE_INIT;
+static volatile uint32_t sgWriteErrors;
+static volatile bool sgCkQueued;
 
 const char *Storage_StateName(StState s)
 {
@@ -288,6 +317,51 @@ static bool checkFormat(bool forceFormat)
   return true;
 }
 
+/* Surge partition: superblock present -> mount. Absent and the whole partition blank (first
+ * 32 bytes of every sector) -> write it. Anything else: UNFORMATTED, never written. Not
+ * touched by STFORMAT. */
+static void sgInit(void)
+{
+  uint8_t id[3];
+  if (W25Q128_ReadId(SG_CHIP, id) != W25Q128_OK || id[0] != 0xEFU) { sgState = ST_STATE_FAULT; return; }
+  SuperRec s;
+  if (W25Q128_Read(SG_CHIP, SG_SUPER, &s, sizeof(s)) != W25Q128_OK) { sgState = ST_STATE_FAULT; return; }
+  bool ok = s.magic == SG_MAGIC && s.version == SG_VERSION && crc32(&s, offsetof(SuperRec, crc)) == s.crc;
+  if (!ok) {
+    uint8_t r[32];
+    for (uint32_t a = SG_SUPER; a < SG_END; a += SECTOR) {
+      if (W25Q128_Read(SG_CHIP, a, r, sizeof(r)) != W25Q128_OK) { sgState = ST_STATE_FAULT; return; }
+      for (unsigned int k = 0; k < sizeof(r); k++) if (r[k] != 0xFFU) {
+        (void)DebugLog_Printf("STORAGE: surge partition (chip 2) has foreign data at 0x%06lX, not used\r\n", (unsigned long)a);
+        sgState = ST_STATE_UNFORMATTED;
+        return;
+      }
+      if (((a / SECTOR) & 63U) == 0U) Supervisor_Heartbeat();
+    }
+    memset(&s, 0xFF, sizeof(s));
+    s.magic = SG_MAGIC; s.version = SG_VERSION;
+    s.crc = crc32(&s, offsetof(SuperRec, crc));
+    memcpy(wbuf, &s, sizeof(s));
+    if (W25Q128_EraseSector(SG_CHIP, SG_SUPER) != W25Q128_OK ||
+        W25Q128_ProgramPage(SG_CHIP, SG_SUPER, wbuf, sizeof(s)) != W25Q128_OK) { sgState = ST_STATE_FAULT; return; }
+    (void)DebugLog_Printf("STORAGE: surge partition created (chip 2)\r\n");
+  }
+  if (!ringMount(&sgEvRing) || !ringMount(&sgCkRing)) { sgState = ST_STATE_FAULT; return; }
+  sgState = ST_STATE_READY;
+  (void)DebugLog_Printf("STORAGE: surge ready, events %lu (seq %lu), checkpoint seq %lu\r\n",
+      (unsigned long)sgEvRing.count, (unsigned long)sgEvRing.seq, (unsigned long)sgCkRing.seq);
+}
+
+static bool sgWriteCheckpoint(void)
+{
+  SgCkRec *k = (SgCkRec *)(void *)rbuf;          /* storage task scratch */
+  memset(k, 0xFF, sizeof(*k));
+  Surge_GetCounters(&k->c);
+  k->seq = sgCkRing.seq + 1U;
+  k->crc = crc32(k, offsetof(SgCkRec, crc));
+  return ringAppend(&sgCkRing, k);
+}
+
 static bool mountAll(void)
 {
   return ringMount(&evRing) && ringMount(&hiRing) && ringMount(&enRing);
@@ -298,6 +372,7 @@ bool Storage_Init(void)
   lock = xSemaphoreCreateMutexStatic(&lockStorage);
   queue = xQueueCreateStatic(QUEUE_LEN, sizeof(QItem), queueBuf, &queueStorage);
   if (lock == NULL || queue == NULL) { state = ST_STATE_FAULT; return false; }
+  sgInit();                         /* chip 2, independent of chip 1 */
   uint8_t id[3];
   if (W25Q128_ReadId(CHIP, id) != W25Q128_OK || id[0] != 0xEFU) { state = ST_STATE_FAULT; return false; }
   if (!checkFormat(false)) {
@@ -314,8 +389,34 @@ bool Storage_Init(void)
   return true;
 }
 
+static void handleSurge(QItem *q)
+{
+  bool ok;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (q->kind == Q_SURGE) {
+    const SurgeEvent *e = &q->u.sg;
+    SgEvRec r;
+    r.seq = e->seq; r.rtc_s = e->rtc_s; r.up_ms = e->up_ms;
+    r.type = e->type; r.origin = e->origin; r.level = e->level; r.mask = e->mask; r.negative = e->negative;
+    r.on = e->on_mask; r.movs = e->mov_mask; r.cm = e->cm_reason;
+    r.peak_dv = e->peak_dv; r.t_over_us = e->t_over_us; r.t_clip_us = e->t_clip_us; r.collapsed = e->collapsed;
+    r.crc = crc32(&r, offsetof(SgEvRec, crc));
+    ok = r.seq > sgEvRing.seq && ringAppend(&sgEvRing, &r);
+  } else {
+    sgCkQueued = false;
+    ok = sgWriteCheckpoint();
+  }
+  xSemaphoreGive(lock);
+  if (!ok) {
+    sgWriteErrors++;
+    (void)DebugLog_Printf("STORAGE: surge write failed (kind %u)\r\n", q->kind);
+    if (sgWriteErrors >= 5U) sgState = ST_STATE_FAULT;
+  }
+}
+
 static void handle(QItem *q)
 {
+  if (q->kind == Q_SURGE || q->kind == Q_SURGE_CK) { handleSurge(q); return; }
   bool ok = true;
   xSemaphoreTake(lock, portMAX_DELAY);
   switch (q->kind) {
@@ -354,7 +455,8 @@ static void storageTask(void *arg)
   QItem q;
   for (;;) {
     if (xQueueReceive(queue, &q, pdMS_TO_TICKS(500)) == pdTRUE) {
-      if (state == ST_STATE_READY || (q.kind == Q_FORMAT && state != ST_STATE_FAULT)) handle(&q);
+      bool surge = q.kind == Q_SURGE || q.kind == Q_SURGE_CK;
+      if (surge ? sgState == ST_STATE_READY : (state == ST_STATE_READY || (q.kind == Q_FORMAT && state != ST_STATE_FAULT))) handle(&q);
     }
     Supervisor_TaskHeartbeat(SUP_TASK_STORAGE);
   }
@@ -371,7 +473,8 @@ bool Storage_Start(void)
 
 static void post(QItem *q)
 {
-  if (queue == NULL || (state != ST_STATE_READY && q->kind != Q_FORMAT)) return;
+  bool surge = q->kind == Q_SURGE || q->kind == Q_SURGE_CK;
+  if (queue == NULL || (surge ? sgState != ST_STATE_READY : (state != ST_STATE_READY && q->kind != Q_FORMAT))) return;
   if (xQueueSend(queue, q, 0) != pdTRUE) dropped++;
 }
 
@@ -424,6 +527,8 @@ void Storage_GetStatus(StStatus *out)
   out->state = state; out->event_seq = evRing.seq; out->history_seq = hiRing.seq; out->energy_seq = enRing.seq;
   out->history_records = hiRing.count; out->dropped = dropped; out->write_errors = writeErrors;
   out->energy_uwh_saved = savedUwh;
+  out->surge_state = sgState; out->surge_seq = sgEvRing.seq; out->surge_ck_seq = sgCkRing.seq;
+  out->surge_write_errors = sgWriteErrors;
   taskEXIT_CRITICAL();
 }
 
@@ -491,4 +596,75 @@ uint32_t Storage_ReadHistory(uint32_t from_rtc_s, StHistoryFn fn, void *ctx)
   }
   xSemaphoreGive(lock);
   return n;
+}
+
+/* ---- surge partition (chip 2) --------------------------------------------- */
+StState Storage_SurgeState(void) { return sgState; }
+uint32_t Storage_SurgeLastSeq(void) { return sgState == ST_STATE_READY ? sgEvRing.seq : 0U; }
+
+bool Storage_SurgeLoadCounters(void *counters, uint32_t size)
+{
+  if (sgState != ST_STATE_READY || sgCkRing.seq == 0U || size != sizeof(SurgeCounters)) return false;
+  /* newest valid checkpoint; a damaged newest record falls back to the one before (ringMount
+   * stops at the last valid record of the newest sector) */
+  uint32_t last = sgCkRing.pos == sgCkRing.base ? sgCkRing.base + sgCkRing.size - sgCkRing.rec : sgCkRing.pos - sgCkRing.rec;
+  SgCkRec *k = (SgCkRec *)(void *)rbuf;           /* boot only, before the storage task writes */
+  if (W25Q128_Read(SG_CHIP, last, k, sizeof(*k)) != W25Q128_OK || !recValid((uint8_t *)k, sizeof(*k))) return false;
+  memcpy(counters, &k->c, sizeof(SurgeCounters));
+  return true;
+}
+
+void Storage_SurgeAppend(const void *surgeEvent)
+{
+  QItem q; q.kind = Q_SURGE; memcpy(&q.u.sg, surgeEvent, sizeof(SurgeEvent));
+  post(&q);
+}
+
+void Storage_SurgeCheckpoint(void)
+{
+  if (sgCkQueued || sgState != ST_STATE_READY) return;
+  sgCkQueued = true;
+  QItem q; q.kind = Q_SURGE_CK;
+  if (queue == NULL || xQueueSend(queue, &q, 0) != pdTRUE) { sgCkQueued = false; dropped++; }
+}
+
+uint32_t Storage_ReadSurgeBefore(uint32_t before_seq, void *surgeEvents, uint32_t max)
+{
+  SurgeEvent *out = surgeEvents;
+  if (sgState != ST_STATE_READY || max == 0U || before_seq == 0U) return 0U;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  uint32_t n = 0, addr = sgEvRing.pos, expect = sgEvRing.seq;
+  if (before_seq <= expect) {
+    uint32_t skip = expect - before_seq + 1U, slots = sgEvRing.size / sgEvRing.rec;
+    if (skip >= slots) skip = slots;
+    uint32_t off = (addr - sgEvRing.base) / sgEvRing.rec;
+    off = (off + slots - (skip % slots)) % slots;
+    addr = sgEvRing.base + off * sgEvRing.rec;
+    expect = skip >= slots ? 0U : before_seq - 1U;
+  }
+  while (n < max && expect > 0U) {
+    addr = addr == sgEvRing.base ? sgEvRing.base + sgEvRing.size - sgEvRing.rec : addr - sgEvRing.rec;
+    SgEvRec r;
+    if (W25Q128_Read(SG_CHIP, addr, &r, sizeof(r)) != W25Q128_OK || !recValid((uint8_t *)&r, sizeof(r)) || r.seq != expect) break;
+    SurgeEvent *e = &out[n];
+    e->seq = r.seq; e->rtc_s = r.rtc_s; e->up_ms = r.up_ms;
+    e->type = r.type; e->origin = r.origin; e->level = r.level; e->mask = r.mask; e->negative = r.negative;
+    e->on_mask = r.on; e->mov_mask = r.movs; e->cm_reason = r.cm;
+    e->peak_dv = r.peak_dv; e->t_over_us = r.t_over_us; e->t_clip_us = r.t_clip_us; e->collapsed = r.collapsed;
+    e->wear_ppm = Surge_EventWear(r.type, r.t_clip_us);
+    n++; expect--;
+  }
+  xSemaphoreGive(lock);
+  return n;
+}
+
+void Storage_PackSurge(const void *surgeEvent, int32_t *a, int32_t *b, int32_t *c)
+{
+  const SurgeEvent *e = surgeEvent;
+  uint32_t top = e->type == SURGE_T_COLLAPSED ? e->collapsed : e->peak_dv;
+  *a = (int32_t)((top << 16) | (e->seq & 0xFFFFU));
+  *b = (int32_t)((uint32_t)(e->mask & 15U) | (uint32_t)(e->negative & 15U) << 4 | (uint32_t)(e->level & 7U) << 8 |
+       (uint32_t)(e->type & 7U) << 11 | (uint32_t)(e->origin & 3U) << 14 | (uint32_t)(e->on_mask & 15U) << 16 |
+       (uint32_t)(e->mov_mask & 31U) << 20 | (uint32_t)(e->cm_reason & 7U) << 25);
+  *c = (int32_t)((uint32_t)e->t_over_us << 16 | e->t_clip_us);
 }

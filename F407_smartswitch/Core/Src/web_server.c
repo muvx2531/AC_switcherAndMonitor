@@ -63,10 +63,11 @@ static unsigned pin(GPIO_TypeDef *port, uint16_t p) { return HAL_GPIO_ReadPin(po
 static void putSurgeEvent(const SurgeEvent *e)
 {
   put("{\"seq\":%lu,\"rtc_s\":%lu,\"up_ms\":%lu,\"type\":\"%s\",\"origin\":\"%s\",\"level\":%u,\"lines\":%u,"
-      "\"negative\":%u,\"on\":%u,\"movs\":%u,\"cm\":%u,\"peak_dv\":%u,\"t_over_us\":%u,\"t_clip_us\":%u,\"wear_ppm\":%lu}",
+      "\"negative\":%u,\"on\":%u,\"movs\":%u,\"cm\":%u,\"peak_dv\":%u,\"t_over_us\":%u,\"t_clip_us\":%u,\"wear_ppm\":%lu,"
+      "\"collapsed\":%u}",
       (unsigned long)e->seq, (unsigned long)e->rtc_s, (unsigned long)e->up_ms, Surge_TypeName(e->type),
       Surge_OriginName(e->origin), e->level, e->mask, e->negative, e->on_mask, e->mov_mask, e->cm_reason,
-      e->peak_dv, e->t_over_us, e->t_clip_us, (unsigned long)e->wear_ppm);
+      e->peak_dv, e->t_over_us, e->t_clip_us, (unsigned long)e->wear_ppm, e->collapsed);
 }
 
 /* "surge":{...} in /api/status (docs/web-status-api.md). Counters: [line][level 1..4]. */
@@ -75,10 +76,12 @@ static void putSurge(void)
   static SurgeStatus g __attribute__((section(".ccmbss")));   /* jsonMutex held: one caller at a time */
   Surge_GetStatus(&g);
   put("\"surge\":{\"enabled\":%s,\"lines\":%u,\"blind\":%s,\"blind_s\":%lu,\"total\":%lu,\"switching\":%lu,"
-      "\"cm_suspect\":%lu,\"ignored\":%lu,\"lost\":%lu,\"board_wear\":\"%s\",",
+      "\"cm_suspect\":%lu,\"ignored\":%lu,\"lost\":%lu,\"collapsed\":%lu,\"board_wear\":\"%s\",\"seq\":%lu,"
+      "\"store\":\"%s\",\"restored\":%s,",
       g.enabled ? "true" : "false", g.en_mask, g.blind ? "true" : "false", (unsigned long)g.blind_s,
       (unsigned long)g.total_surge, (unsigned long)g.total_switching, (unsigned long)g.cm_suspect,
-      (unsigned long)g.ignored, (unsigned long)g.lost, Surge_WearName(g.board_wear));
+      (unsigned long)g.ignored, (unsigned long)g.lost, (unsigned long)g.collapsed, Surge_WearName(g.board_wear),
+      (unsigned long)g.seq, Storage_StateName((StState)g.store), g.restored ? "true" : "false");
   for (unsigned int t = 0; t < 2U; t++) {
     put("\"%s\":[", t ? "by_line_switching" : "by_line");
     for (unsigned int ch = 0; ch < SURGE_LINES; ch++) {
@@ -212,11 +215,15 @@ static void buildStatus(void)
   Storage_GetConfig(&sc);
   put("\"storage\":{\"state\":\"%s\",\"event_seq\":%lu,\"history_records\":%lu,\"energy_saved_mwh\":%lu,"
       "\"dropped\":%lu,\"write_errors\":%lu,\"config\":{\"seq\":%lu,\"amc\":%d,\"ct_phase_cdeg\":%d},"
-      "\"amc_active\":%s,\"rtc_s\":%lu,\"rtc_kept\":%s},",
+      "\"amc_active\":%s,\"rtc_s\":%lu,\"rtc_kept\":%s,"
+      "\"surge\":{\"state\":\"%s\",\"event_seq\":%lu,\"checkpoint_seq\":%lu,\"write_errors\":%lu}},",
       Storage_StateName(st.state), (unsigned long)st.event_seq, (unsigned long)st.history_records,
       (unsigned long)(st.energy_uwh_saved / 1000U), (unsigned long)st.dropped, (unsigned long)st.write_errors,
       (unsigned long)sc.seq, sc.amc_fitted == 0xFFU ? -1 : (int)sc.amc_fitted, (int)sc.ct_phase_cdeg,
-      Acquisition_AmcFitted() ? "true" : "false", (unsigned long)Boot_RtcSeconds(), Boot_RtcKept() ? "true" : "false");
+      Acquisition_AmcFitted() ? "true" : "false", (unsigned long)Boot_RtcSeconds(), Boot_RtcKept() ? "true" : "false",
+      Storage_StateName(st.surge_state), (unsigned long)st.surge_seq, (unsigned long)st.surge_ck_seq,
+      (unsigned long)st.surge_write_errors);
+
 
   RemoteStatus rs;
   RemoteLink_GetStatus(&rs);
@@ -463,18 +470,33 @@ static void buildEvents(const char *q)
   put("]}");
 }
 
-/* GET /api/surge[?n=N]: recent surge events, newest first (RAM in S2; jsonMutex held). */
+/* GET /api/surge[?n=N][&before=SEQ]: surge events, newest first (jsonMutex held). Without
+ * before: the RAM list (includes self-test events, seq 0). With before: flash chip 2, up to 50. */
 static void buildSurge(const char *q)
 {
-  uint32_t want = SURGE_RECENT;
-  if (strncmp(q, "n=", 2) == 0) { want = (uint32_t)atoi(q + 2); if (want == 0U || want > SURGE_RECENT) want = SURGE_RECENT; }
+  uint32_t want = SURGE_RECENT, before = 0U;
+  const char *p = strstr(q, "n=");
+  if (p != NULL) want = (uint32_t)atoi(p + 2);
+  p = strstr(q, "before=");
+  if (p != NULL) before = (uint32_t)strtoul(p + 7, NULL, 10);
+  uint32_t cap = before ? 50U : SURGE_RECENT;
+  if (want == 0U || want > cap) want = cap;
   jsonLen = 0U; jsonOverflow = false;
-  put("{\"rtc_s\":%lu,\"uptime_ms\":%lu,\"events\":[", (unsigned long)Boot_RtcSeconds(),
-      (unsigned long)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+  put("{\"rtc_s\":%lu,\"uptime_ms\":%lu,\"last_seq\":%lu,\"events\":[", (unsigned long)Boot_RtcSeconds(),
+      (unsigned long)(xTaskGetTickCount() * portTICK_PERIOD_MS), (unsigned long)Storage_SurgeLastSeq());
   SurgeEvent e;
-  for (uint32_t i = 0; i < want && Surge_GetRecentAt(i, &e); i++) { if (i) put(","); putSurgeEvent(&e); }
+  if (before) {
+    for (uint32_t i = 0; i < want && before > 1U; i++) {
+      if (Storage_ReadSurgeBefore(before, &e, 1U) != 1U) break;
+      if (i) put(",");
+      putSurgeEvent(&e);
+      before = e.seq;
+    }
+  } else
+    for (uint32_t i = 0; i < want && Surge_GetRecentAt(i, &e); i++) { if (i) put(","); putSurgeEvent(&e); }
   put("]}");
 }
+
 
 /* History aggregation into time buckets, streamed as binary "PQH2":
  * 16-byte header "PQH2", u8 version 2, u8 fields 9, u8 entry size 22, u8 0, u16 bucket s,

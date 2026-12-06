@@ -14,7 +14,11 @@
  *   0x020000  1 MiB   event log       32-byte records, ring of 4 KiB sectors
  *   0x120000  4 MiB   PQ history      32-byte minute records (~91 days)
  *   0xFFF000  4 KiB   reserved for the bring-up flash test
- * Chip 2 is untouched (firmware slots come with the bootloader, Phase 5b).
+ * Chip 2 (firmware slots below 0x202000 belong to FOTA and the bootloader), surge partition
+ * (docs/surge-detection-design.md 7.1; never erased by STFORMAT or FOTA, never reset):
+ *   0x300000  4 KiB   surge superblock
+ *   0x301000  64 KiB  surge counters  256-byte checkpoints (ring: older copies stay as fallback)
+ *   0x320000  1 MiB   surge events    32-byte records (~32,000)
  *
  * Every record carries a sequence number and a CRC-32; a sector is erased just before
  * it is reused. Program operations are read back. Writes happen only in the storage
@@ -35,6 +39,8 @@ typedef enum {
   ST_EV_FIRMWARE,        /* a: boot state (SswBootState), b: result (SswResult), c: version */
   ST_EV_REMOTE_CMD,      /* a: request id, b/c: first 8 bytes of the actor (remote link) */
   ST_EV_REMOTE_LINK,     /* a: 1 connected, 0 disconnected, b: peer IPv4 (network order) */
+  ST_EV_SURGE,           /* copy of a stored surge event: see Storage_PackSurge */
+  ST_EV_SURGE_WEAR,      /* a: board wear (SurgeWear), b: worst MOV wear ppm, c: MOV index */
 } StEventType;
 
 typedef struct {
@@ -84,6 +90,9 @@ typedef struct {
   uint32_t dropped;              /* requests dropped because the queue was full */
   uint32_t write_errors;
   uint64_t energy_uwh_saved;
+  StState surge_state;           /* chip 2 surge partition */
+  uint32_t surge_seq, surge_ck_seq;
+  uint32_t surge_write_errors;
 } StStatus;
 
 /* Default task, after W25Q128_Init and before Acquisition_Start: mounts chip 1, loads the
@@ -113,5 +122,22 @@ uint32_t Storage_LastEventSeq(void);
 /* Iterate history records with rtc_s >= from_rtc_s, oldest first. */
 typedef void (*StHistoryFn)(uint32_t rtc_s, const HistEntry *e, void *ctx);
 uint32_t Storage_ReadHistory(uint32_t from_rtc_s, StHistoryFn fn, void *ctx);
+
+/* ---- surge partition (chip 2) ---- */
+
+StState Storage_SurgeState(void);
+/* Default task, at boot (after Storage_Init): newest checkpoint. False if none. */
+bool Storage_SurgeLoadCounters(void *counters, uint32_t size);
+uint32_t Storage_SurgeLastSeq(void);
+/* Any task: queue one event (seq already assigned) / ask for a counter checkpoint. */
+void Storage_SurgeAppend(const void *surgeEvent);
+void Storage_SurgeCheckpoint(void);
+/* Newest first below before_seq (UINT32_MAX = newest); returns the count (SurgeEvent). */
+uint32_t Storage_ReadSurgeBefore(uint32_t before_seq, void *surgeEvents, uint32_t max);
+/* ST_EV_SURGE fields: a = peak_dv << 16 | (seq & 0xFFFF) (collapsed: count instead of peak),
+ * b = mask | negative << 4 | level << 8 | type << 11 | origin << 14 | on << 16 | movs << 20 | cm << 25,
+ * c = t_over_us << 16 | t_clip_us. */
+void Storage_PackSurge(const void *surgeEvent, int32_t *a, int32_t *b, int32_t *c);
+
 
 #endif

@@ -31,6 +31,7 @@
 #include "pq_history.h"
 #include "ssw_sha256.h"
 #include "storage.h"
+#include "surge.h"
 #include "web_server.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -427,6 +428,26 @@ static void oevent(const StEvent *e)
       break;
     }
     case ST_EV_REMOTE_LINK: oput("\"REMOTE_LINK\",\"connected\":%s,\"peer\":", a ? "true" : "false"); oip((uint32_t)b); break;
+    case ST_EV_SURGE: {
+      /* Storage_PackSurge; the full record (and all older ones) stays on the board: /api/surge */
+      uint32_t ub = (uint32_t)b, type = (ub >> 11) & 7U, top = (uint32_t)a >> 16;
+      oput("\"SURGE\",\"surge_seq16\":%lu,\"kind\":\"%s\",\"origin\":\"%s\",\"level\":%lu,\"lines\":",
+           (unsigned long)((uint32_t)a & 0xFFFFU), Surge_TypeName((uint8_t)type), Surge_OriginName((uint8_t)((ub >> 14) & 3U)),
+           (unsigned long)((ub >> 8) & 7U));
+      ochannels(ub & 15U);
+      oput(",\"negative\":%lu,\"on\":", (unsigned long)((ub >> 4) & 15U));
+      ochannels((ub >> 16) & 15U);
+      oput(",\"movs\":%lu,\"cm\":%lu,\"%s\":%lu,\"t_over_us\":%lu,\"t_clip_us\":%lu",
+           (unsigned long)((ub >> 20) & 31U), (unsigned long)((ub >> 25) & 7U),
+           type == SURGE_T_COLLAPSED ? "collapsed" : "peak_v_x10", (unsigned long)top,
+           (unsigned long)((uint32_t)c >> 16), (unsigned long)((uint32_t)c & 0xFFFFU));
+      break;
+    }
+    case ST_EV_SURGE_WEAR:
+      oput("\"SURGE_WEAR\",\"board_wear\":\"%s\",\"worst_ppm\":%ld,\"mov\":\"%s\"", Surge_WearName((uint8_t)a), (long)b,
+           (c >= 0 && c < (int32_t)SURGE_MOVS) ? Surge_MovNames[c] : "?");
+      break;
+
     default: oput("\"TYPE_%u\",\"a\":%ld,\"b\":%ld,\"c\":%ld", e->type, (long)a, (long)b, (long)c); break;
   }
 }

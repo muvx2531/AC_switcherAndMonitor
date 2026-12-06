@@ -1,7 +1,9 @@
 #include "surge.h"
+#include "storage.h"
 #include "boot.h"
 #include "control.h"
 #include "debug_log.h"
+#include "supervisor.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -15,6 +17,8 @@
 #define L4_T_OVER_US     50U          /* D2: clip and t_over >= 50 us = level 4 */
 #define WEAR_WARN_PPM    500000U      /* 50 % */
 #define WEAR_REPLACE_PPM 1000000U     /* 100 % */
+#define CK_MIN_GAP_S     60U          /* counter checkpoint at most once a minute (design 7) */
+#define CK_IDLE_GAP_S    3600U        /* blind time / ignored / lost only: once an hour */
 
 /* D8 wear table, t_clip buckets -> weight per event in ppm of MOV life (= 1e6 / N pulses).
  * PLACEHOLDERS: N from the TMOV20RP275E pulse-rating curve with an assumed worst-case current
@@ -33,6 +37,13 @@ static SurgeEvent recent[SURGE_RECENT] __attribute__((section(".ccmbss")));   /*
 static uint32_t recentHead, recentCount;
 static volatile uint32_t lastSwitchMs;
 static volatile bool switchSeen;
+/* checkpoint scheduling and rate limit (Acquisition task only) */
+static bool ckDirty, ckMinor, ckNow;
+static uint32_t ckAgeS = CK_MIN_GAP_S;           /* seconds since the last checkpoint request */
+static uint32_t rateMinute = UINT32_MAX;
+static uint8_t rateCount[SURGE_LINES + 1U];      /* stored this minute per line (+ CT-only) */
+static uint16_t rateCollapsed;                   /* not stored this minute */
+static uint8_t rateCollapsedMask;
 
 static uint32_t nowMs(void) { return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS); }
 
@@ -73,6 +84,66 @@ static uint32_t wearFor(uint16_t tClipUs)
   return WEAR_REPLACE_PPM;
 }
 
+uint32_t Surge_EventWear(uint8_t type, uint16_t t_clip_us)
+{
+  return type == SURGE_T_SURGE ? wearFor(t_clip_us) : 0U;
+}
+
+/* Counters for one classified event (caller holds the critical section). Returns true if the
+ * board wear level rose. Used by Surge_Process and by the boot replay. */
+static bool countEvent(const SurgeEvent *e)
+{
+  uint8_t m = e->mask;
+  if (e->type == SURGE_T_TEST || e->type == SURGE_T_COLLAPSED) return false;
+  if (e->type == SURGE_T_CM_SUSPECT) st.cm_suspect++;
+  else {
+    for (unsigned int ch = 0; ch < SURGE_LINES; ch++) {
+      if (!(m & (1U << ch)) || e->level == 0U) continue;
+      if (e->type == SURGE_T_SURGE) st.surge[ch][e->level - 1U]++; else st.switching[ch][e->level - 1U]++;
+    }
+    if (e->type == SURGE_T_SURGE) st.total_surge++; else st.total_switching++;
+  }
+  uint32_t worst = 0U;
+  for (unsigned int k = 0; k < SURGE_MOVS; k++) {
+    if (e->mov_mask & (1U << k)) {
+      if (e->level == 3U) st.mov_l3[k]++;
+      if (e->level == 4U) st.mov_l4[k]++;
+      uint32_t w = st.mov_wear_ppm[k] + e->wear_ppm;
+      st.mov_wear_ppm[k] = w < st.mov_wear_ppm[k] ? UINT32_MAX : w;
+    }
+    if (st.mov_wear_ppm[k] > worst) worst = st.mov_wear_ppm[k];
+  }
+  uint8_t wear = worst >= WEAR_REPLACE_PPM ? SURGE_WEAR_REPLACE : worst >= WEAR_WARN_PPM ? SURGE_WEAR_WARN : SURGE_WEAR_OK;
+  if (wear <= st.board_wear) return false;
+  st.board_wear = wear;    /* latched (D5) */
+  return true;
+}
+
+static void pushRecent(const SurgeEvent *e)
+{
+  recent[recentHead] = *e;
+  recentHead = (recentHead + 1U) % SURGE_RECENT;
+  if (recentCount < SURGE_RECENT) recentCount++;
+}
+
+/* Persist one event: chip 2 surge ring + a copy in the chip 1 event log (remote link, web). */
+static void storeEvent(const SurgeEvent *e)
+{
+  Storage_SurgeAppend(e);
+  int32_t a, b, c;
+  Storage_PackSurge(e, &a, &b, &c);
+  Storage_LogEvent(ST_EV_SURGE, a, b, c, 0);
+}
+
+static void logWear(void)
+{
+  uint32_t worst = 0U, k = 0U;
+  for (unsigned int i = 0; i < SURGE_MOVS; i++) if (st.mov_wear_ppm[i] > worst) { worst = st.mov_wear_ppm[i]; k = i; }
+  Storage_LogEvent(ST_EV_SURGE_WEAR, (int32_t)st.board_wear, (int32_t)worst, (int32_t)k, 0);
+  (void)DebugLog_Printf("SURGE: board wear %s (%s %lu ppm)\r\n", Surge_WearName(st.board_wear), Surge_MovNames[k],
+      (unsigned long)worst);
+}
+
 static uint16_t usOf(uint32_t samples, float fastHz)
 {
   float us = (float)samples * 1e6f / fastHz;
@@ -94,6 +165,7 @@ void Surge_Process(const SurgeRaw *r, uint32_t now_seq, float fast_hz)
     taskENTER_CRITICAL();
     st.ignored++;
     taskEXIT_CRITICAL();
+    ckMinor = true;
     (void)DebugLog_Printf("SURGE: ignored %s event, lines %X\r\n", (r->flags & SURGE_RAW_FORCED) ? "forced" : "stuck",
         r->mask_all);
     return;
@@ -144,41 +216,62 @@ void Surge_Process(const SurgeRaw *r, uint32_t now_seq, float fast_hz)
     e.wear_ppm = wearFor(e.t_clip_us);
   }
 
+  /* rate limit (design 7): per line (lowest line of the event, CT-only in its own bucket),
+   * SURGE_RATE_PER_MIN stored events a minute; the rest are counted and summarized. Self-test
+   * events are never stored and take seq 0. */
+  bool test = e.type == SURGE_T_TEST, store = !test;
+  if (store) {
+    uint32_t minute = e.up_ms / 60000U;
+    if (minute != rateMinute) { rateMinute = minute; memset(rateCount, 0, sizeof(rateCount)); }
+    unsigned int b = SURGE_LINES;
+    for (unsigned int ch = 0; ch < SURGE_LINES; ch++) if (m & (1U << ch)) { b = ch; break; }
+    if (rateCount[b] >= SURGE_RATE_PER_MIN) {
+      store = false;
+      if (rateCollapsed < 0xFFFFU) rateCollapsed++;
+      rateCollapsedMask |= m;
+    } else rateCount[b]++;
+  }
+
   taskENTER_CRITICAL();
-  e.seq = ++st.seq;
-  if (e.type == SURGE_T_TEST) { }                    /* self-test: shown, never counted */
-  else if (e.type == SURGE_T_CM_SUSPECT) st.cm_suspect++;
-  else {
-    for (unsigned int ch = 0; ch < SURGE_LINES; ch++) {
-      if (!(m & (1U << ch)) || e.level == 0U) continue;
-      if (e.type == SURGE_T_SURGE) st.surge[ch][e.level - 1U]++; else st.switching[ch][e.level - 1U]++;
-    }
-    if (e.type == SURGE_T_SURGE) st.total_surge++; else st.total_switching++;
-  }
-  uint32_t worst = 0U;
-  for (unsigned int k = 0; k < SURGE_MOVS; k++) {
-    if (e.mov_mask & (1U << k)) {
-      if (e.level == 3U) st.mov_l3[k]++;
-      if (e.level == 4U) st.mov_l4[k]++;
-      uint32_t w = st.mov_wear_ppm[k] + e.wear_ppm;
-      st.mov_wear_ppm[k] = w < st.mov_wear_ppm[k] ? UINT32_MAX : w;
-    }
-    if (st.mov_wear_ppm[k] > worst) worst = st.mov_wear_ppm[k];
-  }
-  uint8_t wear = worst >= WEAR_REPLACE_PPM ? SURGE_WEAR_REPLACE : worst >= WEAR_WARN_PPM ? SURGE_WEAR_WARN : SURGE_WEAR_OK;
-  bool wearChanged = wear > st.board_wear;
-  if (wearChanged) st.board_wear = wear;    /* latched (D5) */
+  e.seq = store ? ++st.seq : 0U;
+  bool wearChanged = countEvent(&e);
+  if (!test && !store) st.collapsed++;
   st.last = e;
   st.has_last = true;
-  recent[recentHead] = e;
-  recentHead = (recentHead + 1U) % SURGE_RECENT;
-  if (recentCount < SURGE_RECENT) recentCount++;
+  if (store || test) pushRecent(&e);
   taskEXIT_CRITICAL();
 
-  (void)DebugLog_Printf("SURGE: #%lu %s %s L%u lines %X on %X peak %u.%u V t_over %u us t_clip %u us cm %X movs %X +%lu ppm\r\n",
-      (unsigned long)e.seq, Surge_TypeName(e.type), Surge_OriginName(e.origin), e.level, e.mask, e.on_mask,
-      e.peak_dv / 10U, e.peak_dv % 10U, e.t_over_us, e.t_clip_us, e.cm_reason, e.mov_mask, (unsigned long)e.wear_ppm);
-  if (wearChanged) (void)DebugLog_Printf("SURGE: board wear %s\r\n", Surge_WearName(wear));
+  if (store) storeEvent(&e);
+  if (!test) ckDirty = true;
+  if (wearChanged) { ckNow = true; logWear(); }
+  if (store || test)
+    (void)DebugLog_Printf("SURGE: #%lu %s %s L%u lines %X on %X peak %u.%u V t_over %u us t_clip %u us cm %X movs %X +%lu ppm\r\n",
+        (unsigned long)e.seq, Surge_TypeName(e.type), Surge_OriginName(e.origin), e.level, e.mask, e.on_mask,
+        e.peak_dv / 10U, e.peak_dv % 10U, e.t_over_us, e.t_clip_us, e.cm_reason, e.mov_mask, (unsigned long)e.wear_ppm);
+}
+
+/* Summary record for the events the rate limit did not store (once the minute is over). */
+static void flushCollapsed(void)
+{
+  if (rateCollapsed == 0U || (xTaskGetTickCount() * portTICK_PERIOD_MS) / 60000U == rateMinute) return;
+  SurgeEvent e;
+  memset(&e, 0, sizeof(e));
+  e.type = SURGE_T_COLLAPSED;
+  e.origin = SURGE_O_UNKNOWN;
+  e.mask = rateCollapsedMask;
+  e.collapsed = rateCollapsed;
+  e.up_ms = rateMinute * 60000U;
+  e.rtc_s = Boot_RtcSeconds();
+  e.on_mask = onLines();
+  rateCollapsed = 0U;
+  rateCollapsedMask = 0U;
+  taskENTER_CRITICAL();
+  e.seq = ++st.seq;
+  pushRecent(&e);
+  taskEXIT_CRITICAL();
+  storeEvent(&e);
+  ckNow = true;
+  (void)DebugLog_Printf("SURGE: #%lu collapsed %u events, lines %X\r\n", (unsigned long)e.seq, e.collapsed, e.mask);
 }
 
 void Surge_Second(bool enabled, uint8_t en_mask)
@@ -190,6 +283,73 @@ void Surge_Second(bool enabled, uint8_t en_mask)
   st.blind = blind;
   if (blind) st.blind_s++;
   taskEXIT_CRITICAL();
+  if (blind) ckMinor = true;
+  flushCollapsed();
+  if (ckAgeS < UINT32_MAX) ckAgeS++;
+  if ((ckNow || (ckDirty && ckAgeS >= CK_MIN_GAP_S) || (ckMinor && ckAgeS >= CK_IDLE_GAP_S)) &&
+      Storage_SurgeState() == ST_STATE_READY) {
+    Storage_SurgeCheckpoint();
+    ckNow = ckDirty = ckMinor = false;
+    ckAgeS = 0U;
+  }
+}
+
+void Surge_GetCounters(SurgeCounters *out)
+{
+  taskENTER_CRITICAL();
+  out->last_seq = st.seq;
+  memcpy(out->surge, st.surge, sizeof(out->surge));
+  memcpy(out->switching, st.switching, sizeof(out->switching));
+  out->total_surge = st.total_surge; out->total_switching = st.total_switching; out->cm_suspect = st.cm_suspect;
+  out->ignored = st.ignored; out->lost = st.lost; out->collapsed = st.collapsed; out->blind_s = st.blind_s;
+  memcpy(out->mov_l3, st.mov_l3, sizeof(out->mov_l3));
+  memcpy(out->mov_l4, st.mov_l4, sizeof(out->mov_l4));
+  memcpy(out->mov_wear_ppm, st.mov_wear_ppm, sizeof(out->mov_wear_ppm));
+  out->board_wear = st.board_wear;
+  taskEXIT_CRITICAL();
+}
+
+/* Boot: newest checkpoint, then the events stored after it (counted again), then the newest
+ * events for /api/surge. Runs before the Acquisition starts (no concurrent writer of st). */
+void Surge_Restore(void)
+{
+  st.store = (uint8_t)Storage_SurgeState();
+  if (Storage_SurgeState() != ST_STATE_READY) {
+    (void)DebugLog_Printf("SURGE: storage %s, counters in RAM only\r\n", Storage_StateName(Storage_SurgeState()));
+    return;
+  }
+  static SurgeCounters c __attribute__((section(".ccmbss")));   /* 224 B, called once */
+  uint32_t ckSeq = 0U;
+  if (Storage_SurgeLoadCounters(&c, sizeof(c))) {
+    ckSeq = c.last_seq;
+    memcpy(st.surge, c.surge, sizeof(st.surge));
+    memcpy(st.switching, c.switching, sizeof(st.switching));
+    st.total_surge = c.total_surge; st.total_switching = c.total_switching; st.cm_suspect = c.cm_suspect;
+    st.ignored = c.ignored; st.lost = c.lost; st.collapsed = c.collapsed; st.blind_s = c.blind_s;
+    memcpy(st.mov_l3, c.mov_l3, sizeof(st.mov_l3));
+    memcpy(st.mov_l4, c.mov_l4, sizeof(st.mov_l4));
+    memcpy(st.mov_wear_ppm, c.mov_wear_ppm, sizeof(st.mov_wear_ppm));
+    st.board_wear = (uint8_t)c.board_wear;
+    st.restored = true;
+  }
+  uint32_t last = Storage_SurgeLastSeq(), replayed = 0U;
+  st.seq = last > ckSeq ? last : ckSeq;
+  /* replay seq ckSeq+1 .. last, newest first (counting is order-independent) */
+  SurgeEvent e;
+  for (uint32_t before = last + 1U; before > ckSeq + 1U; before--) {
+    if (Storage_ReadSurgeBefore(before, &e, 1U) != 1U || e.seq <= ckSeq) break;
+    (void)countEvent(&e);
+    replayed++;
+    if ((replayed & 63U) == 0U) Supervisor_Heartbeat();
+  }
+  /* newest events into the RAM list, oldest first */
+  uint32_t n = last < SURGE_RECENT ? last : SURGE_RECENT;
+  for (uint32_t i = n; i > 0U; i--)
+    if (Storage_ReadSurgeBefore(last - i + 2U, &e, 1U) == 1U) { pushRecent(&e); st.last = e; st.has_last = true; }
+  if (replayed) ckNow = true;                     /* fold the replayed events into a checkpoint */
+  (void)DebugLog_Printf("SURGE: restored seq %lu (checkpoint %lu, replayed %lu), surge %lu, switching %lu, cm %lu, wear %s\r\n",
+      (unsigned long)st.seq, (unsigned long)ckSeq, (unsigned long)replayed, (unsigned long)st.total_surge,
+      (unsigned long)st.total_switching, (unsigned long)st.cm_suspect, Surge_WearName(st.board_wear));
 }
 
 void Surge_NoteLost(uint32_t n)
@@ -197,6 +357,7 @@ void Surge_NoteLost(uint32_t n)
   taskENTER_CRITICAL();
   st.lost += n;
   taskEXIT_CRITICAL();
+  ckMinor = true;
 }
 
 void Surge_NoteCtDip(void)
@@ -204,6 +365,7 @@ void Surge_NoteCtDip(void)
   taskENTER_CRITICAL();
   st.ignored++;
   taskEXIT_CRITICAL();
+  ckMinor = true;
   (void)DebugLog_Printf("SURGE: ignored CT spike at an AC dip\r\n");
 }
 
@@ -212,6 +374,7 @@ void Surge_GetStatus(SurgeStatus *out)
   taskENTER_CRITICAL();
   *out = st;
   taskEXIT_CRITICAL();
+  out->store = (uint8_t)Storage_SurgeState();
 }
 
 bool Surge_GetRecentAt(uint32_t i, SurgeEvent *out)
@@ -235,7 +398,9 @@ uint32_t Surge_GetRecent(SurgeEvent *out, uint32_t max)
 
 const char *Surge_TypeName(uint8_t t)
 {
-  return t == SURGE_T_SWITCHING ? "switching" : t == SURGE_T_CM_SUSPECT ? "cm_suspect" : t == SURGE_T_TEST ? "test" : "surge";
+  return t == SURGE_T_SWITCHING ? "switching" : t == SURGE_T_CM_SUSPECT ? "cm_suspect" : t == SURGE_T_TEST ? "test" :
+         t == SURGE_T_COLLAPSED ? "collapsed" : "surge";
+
 }
 const char *Surge_OriginName(uint8_t o)
 {

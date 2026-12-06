@@ -9,8 +9,10 @@
  * four (P-N) lines against the threshold and hands one SurgeRaw record per event to the
  * Acquisition task, which calls Surge_Process(). This module classifies the event
  * (surge / switching / cm_suspect, origin, level), keeps the counters and the MOV wear
- * index (D8) and serves them to the web and the remote link. S2 keeps everything in RAM;
- * S3 adds flash chip 2 (counters are never reset, D5). Nothing here touches the relays. */
+ * index (D8) and serves them to the web and the remote link. S3: every counted event is kept on
+ * flash chip 2 (Storage, surge partition) with a counter checkpoint at most once a minute, and
+ * copied to the chip 1 event log (ST_EV_SURGE) for the remote link. Nothing is ever reset (D5).
+ * Nothing here touches the relays. */
 
 #define SURGE_LINES      4U
 #define SURGE_LEVELS     4U
@@ -45,7 +47,9 @@ typedef struct {
 #define SURGE_RAW_TEST    0x10U  /* bench self-test (serial SURGETEST): not counted */
 #define SURGE_TEST_COUNTS 2150   /* self-test threshold, 315 V: the 230 V sine peak (325 V) crosses it */
 
-typedef enum { SURGE_T_SURGE = 0, SURGE_T_SWITCHING, SURGE_T_CM_SUSPECT, SURGE_T_TEST } SurgeType;
+typedef enum { SURGE_T_SURGE = 0, SURGE_T_SWITCHING, SURGE_T_CM_SUSPECT, SURGE_T_TEST,
+               SURGE_T_COLLAPSED } SurgeType;  /* collapsed: summary of rate-limited events */
+#define SURGE_RATE_PER_MIN 20U   /* events stored one by one per line and minute (design 7) */
 typedef enum { SURGE_O_INCOMING = 0, SURGE_O_LOAD_SIDE, SURGE_O_UNKNOWN } SurgeOrigin;
 typedef enum { SURGE_WEAR_OK = 0, SURGE_WEAR_WARN, SURGE_WEAR_REPLACE } SurgeWear;
 /* cm_suspect reasons (bits) */
@@ -59,7 +63,7 @@ typedef struct {
   uint32_t up_ms;                /* uptime at the start of the event */
   uint8_t type;                  /* SurgeType */
   uint8_t origin;                /* SurgeOrigin */
-  uint8_t level;                 /* 1..4, 0 for cm_suspect from the CT only */
+  uint8_t level;                 /* 1..4, 0 for a CT-only spike or a collapsed summary */
   uint8_t mask;                  /* lines (mask_first) */
   uint8_t negative;              /* polarity of those lines */
   uint8_t on_mask;               /* lines that were ON (NC closed) */
@@ -68,8 +72,21 @@ typedef struct {
   uint16_t peak_dv;              /* V x10, max over the lines; clipped events read ~4950 */
   uint16_t t_over_us;            /* max over the lines */
   uint16_t t_clip_us;
+  uint16_t collapsed;            /* SURGE_T_COLLAPSED: events counted but not stored one by one */
   uint32_t wear_ppm;             /* added to each MOV in mov_mask */
 } SurgeEvent;
+_Static_assert(sizeof(SurgeEvent) == 32, "SurgeEvent size");
+
+/* Persistent counters (flash chip 2 checkpoint, never reset). */
+typedef struct {
+  uint32_t last_seq;             /* newest event seq included in these counters */
+  uint32_t surge[SURGE_LINES][SURGE_LEVELS];
+  uint32_t switching[SURGE_LINES][SURGE_LEVELS];
+  uint32_t total_surge, total_switching, cm_suspect, ignored, lost, collapsed, blind_s;
+  uint32_t mov_l3[SURGE_MOVS], mov_l4[SURGE_MOVS], mov_wear_ppm[SURGE_MOVS];
+  uint32_t board_wear;
+} SurgeCounters;
+_Static_assert(sizeof(SurgeCounters) <= 248, "SurgeCounters must fit a 256-byte record");
 
 typedef struct {
   bool enabled;                  /* AMC fitted, rail on and settled */
@@ -81,15 +98,26 @@ typedef struct {
   uint32_t total_surge, total_switching, cm_suspect;
   uint32_t ignored;              /* stuck / forced events (fail-safe, overvoltage) */
   uint32_t lost;                 /* records dropped because the ISR queue was full */
+  uint32_t collapsed;            /* counted but not stored one by one (rate limit) */
   uint32_t mov_l3[SURGE_MOVS], mov_l4[SURGE_MOVS];
   uint32_t mov_wear_ppm[SURGE_MOVS];   /* 1,000,000 = 100 % */
   uint8_t board_wear;            /* SurgeWear, latched */
-  uint32_t seq;                  /* last event seq */
+  uint32_t seq;                  /* last event seq (persistent) */
+  uint8_t store;                 /* StState of the chip 2 surge partition */
+  bool restored;                 /* counters loaded from flash at boot */
   bool has_last;
   SurgeEvent last;
 } SurgeStatus;
 
-/* Acquisition task: one call per record from the interrupt. now_seq = current fast-sample
+/* Default task, after Storage_Init and before the Acquisition starts: counters and recent
+ * events from flash chip 2. */
+void Surge_Restore(void);
+/* Storage task: the counters to checkpoint. */
+void Surge_GetCounters(SurgeCounters *out);
+/* Wear added to each charged MOV by an event (0 except type surge). */
+uint32_t Surge_EventWear(uint8_t type, uint16_t t_clip_us);
+/* Acquisition task: one call per record from the interrupt.
+ now_seq = current fast-sample
  * index, fast_hz = fast sample rate. */
 void Surge_Process(const SurgeRaw *r, uint32_t now_seq, float fast_hz);
 /* Acquisition task, once per second: watch state and blind time. */

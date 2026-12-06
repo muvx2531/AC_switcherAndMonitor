@@ -35,6 +35,8 @@
 #include "acquisition.h"
 #include "power.h"
 #include "storage.h"
+#include "surge.h"
+
 #include "remote_link.h"
 #include "ssw_image.h"
 #include "fota.h"
@@ -920,6 +922,8 @@ void StartDefaultTask(void *argument)
     if (flashInit == W25Q128_OK) FlashDmaTest_Identify();
     else (void) DebugLog_Printf("FLASH DMA init failed %u\r\n", flashInit);
     if (flashInit == W25Q128_OK) (void) Storage_Init();
+    /* Surge counters and events from flash chip 2, before the storage task and the Acquisition run. */
+    Surge_Restore();
     if (!Storage_Start())
       (void) DebugLog_Printf("STORAGE: not started\r\n");
     Storage_LogEvent(ST_EV_BOOT, (int32_t)Boot_ResetCauseIndex(), (int32_t)Boot_ResetCount(), 0, 0);
