@@ -126,6 +126,19 @@ canvas{width:100%;height:150px;display:block}
         <h2 style="margin-top:10px">Current harmonics (% of fundamental) <span class="sub" id="hi-h1" style="text-transform:none;letter-spacing:0"></span></h2><canvas id="c-hi" style="height:124px"></canvas>
         <p class="note">Bars are harmonic orders 2–25 (order × mains frequency = 100–1250 Hz at 50 Hz), as % of the fundamental (h1, shown in each title; h1 itself is always 100 %). Odd orders in colour, even orders grey. Current harmonics need at least 0.1 A.</p></div>
     </div>
+    <div class="row" style="margin-top:16px">
+      <div class="card"><h2>Surge detection <span id="sg-badge"></span> <span class="sub" id="sg-note" style="text-transform:none;letter-spacing:0"></span></h2>
+        <div class="row r11">
+          <div><table><thead><tr><th>Line</th><th class="n">L1</th><th class="n">L2</th><th class="n">L3</th><th class="n">L4</th></tr></thead><tbody id="sg-lines"></tbody></table>
+            <p class="note">Surges per line and level (switching transients in grey, after the slash). L1 400–450 V · L2 450–495 V · L3 clipped, under 50 µs above 400 V · L4 clipped, 50 µs or longer.</p>
+            <dl class="kv" id="sg-sum"></dl></div>
+          <div><table><thead><tr><th>MOV</th><th class="n">L3</th><th class="n">L4</th><th class="n">Wear</th><th style="width:35%"></th></tr></thead><tbody id="sg-mov"></tbody></table>
+            <p class="note">Wear index (estimate, D8): each clipped surge adds a share of the MOV's pulse life by its time above 495 V. The board cannot measure MOV current, so this is a cautious warning, not a measured life. WARN at 50 %, replace the board at 100 %. Counters are never reset.</p></div>
+        </div>
+        <h2 style="margin-top:12px">Recent events</h2>
+        <table><thead><tr><th>#</th><th>When</th><th>Type</th><th>Lines</th><th class="n">Level</th><th class="n">Peak</th><th class="n">Above 400 V</th><th class="n">Clipped</th></tr></thead><tbody id="sg-recent"></tbody></table>
+      </div>
+    </div>
   </section>
   <section class="view" id="v-relays" hidden>
     <div class="banner bad" id="relay-na" hidden>Relay control is not available on this firmware (read-only build). Relay commands arrive with the Control service (architecture Phase 2). For bench tests use the serial console.</div>
@@ -583,6 +596,11 @@ function mockStatus() {
              events: { active: true, supply_min_dv: 2288, supply_max_dv: 2301, sag: 1, swell: 0, interruption: 2, last: { type: "SAG", start_ms: 4000, duration_ms: 120, extreme_dv: 1850, active: false, open_ended: false } },
              contact: [0, 1, 2, 3].map(ch => (M.output >> ch) & 1 && on24 ? "OK" : "OK") } },
     amc_diag: [1, 1, 1, 0],
+    surge: { enabled: true, lines: 7, blind: false, blind_s: 0, total: 3, switching: 5, cm_suspect: 1, ignored: 0, lost: 0, board_wear: "OK",
+      by_line: [[1, 0, 1, 0], [0, 0, 1, 0], [1, 0, 1, 0], [0, 0, 0, 0]], by_line_switching: [[2, 1, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0]],
+      mov: [{ name: "R120", l3: 2, l4: 0, wear_ppm: 2100 }, { name: "R102", l3: 2, l4: 0, wear_ppm: 2100 }, { name: "R107", l3: 1, l4: 0, wear_ppm: 1100 },
+            { name: "R113", l3: 2, l4: 0, wear_ppm: 2100 }, { name: "R119", l3: 0, l4: 0, wear_ppm: 0 }],
+      last: { seq: 9, rtc_s: 899999000, up_ms: 3000000, type: "surge", origin: "incoming", level: 3, lines: 7, negative: 0, on: 7, movs: 15, cm: 0, peak_dv: 4952, t_over_us: 31, t_clip_us: 16, wear_ppm: 100 } },
     flash: [{ ok: true, jedec: "EF 40 18" }, { ok: true, jedec: "EF 40 18" }],
     remote: { enabled: M.remote.enabled === 1, key_set: M.remote.key_set, state: !M.remote.enabled ? "DISABLED" : M.remote.key_set ? "CONNECTED" : "NO_KEY",
               peer: "192.168.1.12", connected_s: t / 1000 | 0, connects: 1, auth_failures: 0, sweeps: 0, commands: 3, rejected: 0,
@@ -601,6 +619,10 @@ async function mockApi(method, path, b) {
   if (path === "/api/status") return mockStatus();
   if (path === "/api/session") { if (!S.auth) fail(401, "sign in required"); return {}; }
   if (path === "/api/waveform") return mockWave();
+  if (path.startsWith("/api/surge")) return { rtc_s: 900000000, uptime_ms: 3600000, events: [
+    { seq: 9, rtc_s: 899999000, up_ms: 2600000, type: "surge", origin: "incoming", level: 3, lines: 7, negative: 0, on: 7, movs: 15, cm: 0, peak_dv: 4952, t_over_us: 31, t_clip_us: 16, wear_ppm: 100 },
+    { seq: 8, rtc_s: 899990000, up_ms: 2000000, type: "cm_suspect", origin: "unknown", level: 0, lines: 0, negative: 0, on: 7, movs: 0, cm: 2, peak_dv: 0, t_over_us: 0, t_clip_us: 0, wear_ppm: 0 },
+    { seq: 7, rtc_s: 899980000, up_ms: 1000000, type: "switching", origin: "load_side", level: 1, lines: 2, negative: 2, on: 5, movs: 0, cm: 0, peak_dv: 4123, t_over_us: 8, t_clip_us: 0, wear_ppm: 0 }] };
   if (path.startsWith("/api/events")) return { rtc_s: 900000000, uptime_s: 3600, events: [
     { seq: 12, rtc_s: 899999000, up_s: 2600, type: 6, a: 1, b: 180, c: 1850 }, { seq: 11, rtc_s: 899998000, up_s: 1600, type: 2, a: 7, b: 1, c: 2 | (0 << 8) | (1 << 16) },
     { seq: 10, rtc_s: 899997000, up_s: 600, type: 3, a: 2, b: 0, c: 0 }, { seq: 9, rtc_s: 899996400, up_s: 0, type: 1, a: 5, b: 0, c: 0 }] };
@@ -641,7 +663,7 @@ async function mockApi(method, path, b) {
 }
 
 /* ---- Quality tab: canvas charts, no external libraries ---- */
-const Q = { range: "live", live: [], hist: null, histAt: 0, wave: null, waveAt: 0 };
+const Q = { range: "live", live: [], hist: null, histAt: 0, wave: null, waveAt: 0, surgeAt: 0, surgeSeq: -1, surgeRecent: null, boardUnixOffset: null };
 const LIVE_MAX = 1800;
 const cv = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 function prep(c) {
@@ -804,6 +826,40 @@ async function apiBin(path) {
   if (useMock) return path.includes("range=") ? mockHistory2(path.split("range=")[1]) : mockHistory();
   const r = await fetch(path, { cache: "no-store" }); if (!r.ok) throw new Error(r.status); return r.arrayBuffer();
 }
+const SG_TYPE = { surge: ["surge", "bad"], switching: ["switching", "neutral"], cm_suspect: ["common mode?", "warn"], test: ["self-test", "neutral"] };
+const SG_ORIGIN = { incoming: "from mains", load_side: "load side", unknown: "origin unknown" };
+const lineList = m => [0, 1, 2, 3].filter(c => m & (1 << c)).map(c => "CH" + (c + 1)).join("+") || "—";
+function sgWhen(e, r) {
+  if (r && r.rtc_s && Q.boardUnixOffset != null) return new Date((e.rtc_s + Q.boardUnixOffset) * 1000).toLocaleString();
+  return "uptime " + uptime(e.up_ms);
+}
+async function refreshSurge(d) {
+  const g = d.surge;
+  if (!g) { $("sg-badge").innerHTML = badge("not in this firmware", "neutral"); return; }
+  const wc = g.board_wear === "OK" ? "ok" : g.board_wear === "WARN" ? "warn" : "bad";
+  $("sg-badge").innerHTML = badge(g.board_wear === "REPLACE_BOARD" ? "REPLACE BOARD" : "MOV wear " + g.board_wear, wc);
+  $("sg-note").textContent = !g.enabled ? "detector off (no AMC, rail off or settling)" :
+    g.blind ? "all outputs OFF: surges from the mains are not visible" : "watching " + lineList(g.lines);
+  $("sg-lines").innerHTML = [0, 1, 2, 3].map(ch => `<tr><td>CH${ch + 1}</td>${[0, 1, 2, 3].map(l =>
+    `<td class="n">${g.by_line[ch][l]}<span class="sub"> / ${g.by_line_switching[ch][l]}</span></td>`).join("")}</tr>`).join("");
+  $("sg-sum").innerHTML = kv([["Surges", g.total], ["Switching transients", g.switching], ["Common mode suspected", g.cm_suspect],
+    ["Ignored (fail-safe / overvoltage)", g.ignored + (g.lost ? ` · lost ${g.lost}` : "")], ["Blind time", uptime(g.blind_s * 1000)]]);
+  $("sg-mov").innerHTML = g.mov.map(m => { const pc = m.wear_ppm / 1e4, c = pc >= 100 ? "bad" : pc >= 50 ? "warn" : "ok";
+    return `<tr><td>${m.name}${m.name === "R120" ? " (input)" : ""}</td><td class="n">${m.l3}</td><td class="n">${m.l4}</td><td class="n">${pc.toFixed(pc < 10 ? 2 : 1)} %</td>` +
+      `<td><div class="bar"><i style="width:${Math.min(100, pc)}%;background:var(--${c})"></i></div></td></tr>`; }).join("");
+  const now = Date.now();
+  if (g.seq !== Q.surgeSeq || now - Q.surgeAt > 30000) {
+    Q.surgeAt = now;
+    try { Q.surgeRecent = await api("GET", "/api/surge?n=16"); Q.surgeSeq = g.last ? g.last.seq : 0; } catch (e) { }
+  }
+  const r = Q.surgeRecent;
+  if (r && d.time && d.time.valid) Q.boardUnixOffset = d.time.unix - r.rtc_s;
+  $("sg-recent").innerHTML = r && r.events.length ? r.events.map(e => { const [t, c] = SG_TYPE[e.type] || [e.type, "neutral"];
+    return `<tr><td>${e.seq}</td><td>${esc(sgWhen(e, r))}</td><td>${badge(t, c)} <span class="sub">${e.type === "cm_suspect" ? "" : SG_ORIGIN[e.origin] || ""}</span></td>` +
+      `<td>${lineList(e.lines)}</td><td class="n">${e.level ? "L" + e.level : "—"}</td><td class="n">${e.lines ? (e.peak_dv / 10).toFixed(0) + " V" + (e.t_clip_us ? "+" : "") : "CT"}</td>` +
+      `<td class="n">${e.t_over_us} µs</td><td class="n">${e.t_clip_us} µs</td></tr>`; }).join("")
+    : `<tr><td colspan="8" class="sub">No surge events since boot</td></tr>`;
+}
 async function refreshQuality(d) {
   if (view !== "quality") return;
   const now = Date.now();
@@ -834,6 +890,7 @@ async function refreshQuality(d) {
   $("hi-h1").textContent = i1 == null ? "" : `h1 ≈ ${i1.toFixed(2)} A · THD ${(p.i_thd_x10 / 10).toFixed(1)} %`;
   barChart($("c-hv"), p && p.v_h_x10 ? p.v_h_x10.map(v => v / 10) : null, 1, cv("--info"), f1);
   barChart($("c-hi"), p && p.i_h_x10 ? p.i_h_x10.map(v => v / 10) : null, 10, cv("--warn"), f1);
+  await refreshSurge(d);
 }
 document.getElementById("qrange").onclick = e => {
   const b = e.target.closest("button[data-r]"); if (!b) return;

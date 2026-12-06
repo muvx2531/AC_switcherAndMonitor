@@ -20,6 +20,7 @@
 #include "control.h"
 #include "web_auth.h"
 #include "remote_link.h"
+#include "surge.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -58,6 +59,42 @@ static void put(const char *fmt, ...)
 }
 
 static unsigned pin(GPIO_TypeDef *port, uint16_t p) { return HAL_GPIO_ReadPin(port, p) == GPIO_PIN_SET ? 1U : 0U; }
+
+static void putSurgeEvent(const SurgeEvent *e)
+{
+  put("{\"seq\":%lu,\"rtc_s\":%lu,\"up_ms\":%lu,\"type\":\"%s\",\"origin\":\"%s\",\"level\":%u,\"lines\":%u,"
+      "\"negative\":%u,\"on\":%u,\"movs\":%u,\"cm\":%u,\"peak_dv\":%u,\"t_over_us\":%u,\"t_clip_us\":%u,\"wear_ppm\":%lu}",
+      (unsigned long)e->seq, (unsigned long)e->rtc_s, (unsigned long)e->up_ms, Surge_TypeName(e->type),
+      Surge_OriginName(e->origin), e->level, e->mask, e->negative, e->on_mask, e->mov_mask, e->cm_reason,
+      e->peak_dv, e->t_over_us, e->t_clip_us, (unsigned long)e->wear_ppm);
+}
+
+/* "surge":{...} in /api/status (docs/web-status-api.md). Counters: [line][level 1..4]. */
+static void putSurge(void)
+{
+  static SurgeStatus g __attribute__((section(".ccmbss")));   /* jsonMutex held: one caller at a time */
+  Surge_GetStatus(&g);
+  put("\"surge\":{\"enabled\":%s,\"lines\":%u,\"blind\":%s,\"blind_s\":%lu,\"total\":%lu,\"switching\":%lu,"
+      "\"cm_suspect\":%lu,\"ignored\":%lu,\"lost\":%lu,\"board_wear\":\"%s\",",
+      g.enabled ? "true" : "false", g.en_mask, g.blind ? "true" : "false", (unsigned long)g.blind_s,
+      (unsigned long)g.total_surge, (unsigned long)g.total_switching, (unsigned long)g.cm_suspect,
+      (unsigned long)g.ignored, (unsigned long)g.lost, Surge_WearName(g.board_wear));
+  for (unsigned int t = 0; t < 2U; t++) {
+    put("\"%s\":[", t ? "by_line_switching" : "by_line");
+    for (unsigned int ch = 0; ch < SURGE_LINES; ch++) {
+      const uint32_t *c = t ? g.switching[ch] : g.surge[ch];
+      put("%s[%lu,%lu,%lu,%lu]", ch ? "," : "", (unsigned long)c[0], (unsigned long)c[1], (unsigned long)c[2], (unsigned long)c[3]);
+    }
+    put("],");
+  }
+  put("\"mov\":[");
+  for (unsigned int k = 0; k < SURGE_MOVS; k++)
+    put("%s{\"name\":\"%s\",\"l3\":%lu,\"l4\":%lu,\"wear_ppm\":%lu}", k ? "," : "", Surge_MovNames[k],
+        (unsigned long)g.mov_l3[k], (unsigned long)g.mov_l4[k], (unsigned long)g.mov_wear_ppm[k]);
+  put("],\"last\":");
+  if (g.has_last) putSurgeEvent(&g.last); else put("null");
+  put("},");
+}
 
 static void buildStatus(void)
 {
@@ -161,6 +198,7 @@ static void buildStatus(void)
 
   put("\"amc_diag\":[%u,%u,%u,%u],", pin(DIAG_S1_GPIO_Port, DIAG_S1_Pin), pin(DIAG_S2_GPIO_Port, DIAG_S2_Pin),
       pin(DIAG_S3_GPIO_Port, DIAG_S3_Pin), pin(DIAG_S4_GPIO_Port, DIAG_S4_Pin));
+  putSurge();
 
   put("\"flash\":[");
   for (unsigned int i = 0; i < 2U; i++)
@@ -422,6 +460,19 @@ static void buildEvents(const char *q)
     put("%s{\"seq\":%lu,\"rtc_s\":%lu,\"up_s\":%lu,\"type\":%u,\"a\":%ld,\"b\":%ld,\"c\":%ld}", i ? "," : "",
         (unsigned long)ev[i].seq, (unsigned long)ev[i].rtc_s, (unsigned long)ev[i].uptime_s, ev[i].type,
         (long)ev[i].a, (long)ev[i].b, (long)ev[i].c);
+  put("]}");
+}
+
+/* GET /api/surge[?n=N]: recent surge events, newest first (RAM in S2; jsonMutex held). */
+static void buildSurge(const char *q)
+{
+  uint32_t want = SURGE_RECENT;
+  if (strncmp(q, "n=", 2) == 0) { want = (uint32_t)atoi(q + 2); if (want == 0U || want > SURGE_RECENT) want = SURGE_RECENT; }
+  jsonLen = 0U; jsonOverflow = false;
+  put("{\"rtc_s\":%lu,\"uptime_ms\":%lu,\"events\":[", (unsigned long)Boot_RtcSeconds(),
+      (unsigned long)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+  SurgeEvent e;
+  for (uint32_t i = 0; i < want && Surge_GetRecentAt(i, &e); i++) { if (i) put(","); putSurgeEvent(&e); }
   put("]}");
 }
 
@@ -687,6 +738,14 @@ static error_t requestCallback(HttpConnection *connection, const char_t *uri)
     if (xSemaphoreTake(jsonMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
       return httpSendErrorResponse(connection, 503, "Busy");
     buildEvents(connection->request.queryString);
+    error_t error = jsonOverflow ? httpSendErrorResponse(connection, 500, "Too large") : sendJson(connection, json, jsonLen);
+    xSemaphoreGive(jsonMutex);
+    return error;
+  }
+  if (get && strcmp(uri, "/api/surge") == 0) {
+    if (xSemaphoreTake(jsonMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+      return httpSendErrorResponse(connection, 503, "Busy");
+    buildSurge(connection->request.queryString);
     error_t error = jsonOverflow ? httpSendErrorResponse(connection, 500, "Too large") : sendJson(connection, json, jsonLen);
     xSemaphoreGive(jsonMutex);
     return error;

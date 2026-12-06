@@ -125,6 +125,10 @@ static void handleLine(char *line)
     Boot_ClearResetCount();
     (void)snprintf(body, sizeof(body), "%s,CLRSAFE,OK", seq); response(body); return;
   }
+  if (strcmp(line + 4, "SURGETEST") == 0) { /* one self-test surge event (not counted) */
+    bool ok = Acquisition_SurgeSelfTest();
+    (void)snprintf(body, sizeof(body), "%s,SURGETEST,%s", seq, ok ? "STARTED" : "OFF"); response(body); return;
+  }
   if (strcmp(line + 4, "WDTTEST") == 0) {   /* stop the default task heartbeat: watchdog reset test */
     Supervisor_WdtTest();
     (void)snprintf(body, sizeof(body), "%s,WDTTEST,STARTED", seq); response(body); return;

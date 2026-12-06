@@ -138,5 +138,7 @@ uint64_t Acquisition_EnergyUwh(void);
 float Acquisition_CtPhaseDeg(void);
 const char *Acquisition_EventName(AcqPqEvent e);
 const char *Acquisition_ContactName(AcqPqContact c);
+/* Bench self-test of the surge detector (serial SURGETEST); false if the detector is off. */
+bool Acquisition_SurgeSelfTest(void);
 
 #endif
