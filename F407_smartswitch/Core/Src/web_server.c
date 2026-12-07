@@ -502,7 +502,7 @@ static void buildSurge(const char *q)
 
 /* History aggregation into time buckets, streamed as binary "PQH2":
  * 16-byte header "PQH2", u8 version 2, u8 fields 9, u8 entry size 22, u8 0, u16 bucket s,
- * u16 0, u32 RTC now (s since 2000); then entries u32 bucket end RTC + 9 x i16, oldest first.
+ * u16 bucket s >> 16, u32 RTC now (s since 2000); then entries u32 bucket end RTC + 9 x i16, oldest first.
  * Chunked transfer (length unknown in advance). */
 typedef struct {
   HttpConnection *c;

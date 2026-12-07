@@ -287,7 +287,7 @@ event ที่เข้าข้อ 1 หรือข้อ 3 จะถูก�
 | 0x020000 | event log 1 MiB | ว่าง (สำรอง) หลัง migrate |
 | 0x120000 | PQ history รายนาที 4 MiB (~91 วัน) | เหมือนเดิม |
 | 0x520000 | ว่าง | **event log 4 MiB** (131,072 รายการ) |
-| 0x920000 | ว่าง | **PQ history รายชั่วโมง 2 MiB** (~7.5 ปี) |
+| 0x920000 | ว่าง | **PQ history รายชั่วโมง 2 MiB** (~7.5 ปี, เขียนตั้งแต่ 0.12.3) |
 | 0xB20000–0xFFEFFF | ว่าง | ว่าง ~4.9 MiB |
 
 Migration อัตโนมัติตอนบูตครั้งแรกด้วย fw ใหม่: superblock = layout 1 → คัดลอก event เดิมไป 0x520000 → ตรวจ CRC →
@@ -327,7 +327,7 @@ Migration ต้องทำใน storage task **หลังบูต** (state
 | S2 | ไม่บังคับ แต่ควรเพิ่ม | tester ข้าม field ที่ไม่รู้จักอยู่แล้ว · เพิ่ม `surge_quiet` (ระหว่าง soak ต้องไม่มี `surge`) และตรวจว่า event ที่เกิดช่วง relay test เป็น `switching` ทั้งหมด |
 | S3 | **ต้องแก้** | `storage_ready`: ยอมรับ `MIGRATING` แล้วรอจน `READY` (ตอนนี้รอแค่ 15 s) · เพิ่มเช็ค layout = 2, `event_seq` ไม่ลดลงเทียบกับรายงานครั้งก่อนของ UID เดียวกัน, surge storage (chip 2) `READY` · boot log regex รู้จักบรรทัด migrate · `sim.py` เพิ่ม field ใหม่และ fault แบบ `MIGRATING` / surge `UNFORMATTED` · WORK-INSTRUCTION อัปเดต |
 
-สถานะ (2026-12-06): S1 และ S2 ทดสอบบน bench แล้ว S3 ทำแล้วใน 0.12.0–0.12.2 (ดู `surge-s3-storage.md`) เหลือ PQ รายชั่วโมง, tester รันจริง และ soak 24 ชม.
+สถานะ (2026-12-07): S1–S3 เสร็จและทดสอบบน bench แล้ว PQ รายชั่วโมงอยู่ใน 0.12.3 tester รันจริงบน 0.12.2 ผ่าน และ soak 24 ชม. บน 0.12.3 ผ่าน (ดู `surge-s3-storage.md`) ที่เหลือคือ S4 (calibrate ด้วย surge generator)
 
 ## 10. การตัดสินใจ
 

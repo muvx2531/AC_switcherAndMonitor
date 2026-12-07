@@ -45,7 +45,7 @@ top-level `surge`, the same object as `/api/status`).
 |---|---|---|
 | 0x020000 | event log 1 MiB | left as is (reserved) |
 | 0x520000 | — | event log 4 MiB (131,072 records) |
-| 0x920000 | — | reserved for hourly PQ history 2 MiB (**not written yet**) |
+| 0x920000 | — | hourly PQ history 2 MiB (65,536 records, ~7.5 years; written since 0.12.3) |
 
 The other partitions don't move. A layout 1 board boots with the old log mounted, read-only, and
 reports `MIGRATING`. The storage task then copies the log sector by sector (oldest first, raw
@@ -70,11 +70,25 @@ data on chip 2 is kept.
 | 0.12.2 migration from layout 1 | 191 events, 2 sectors in 3.4 s, seq continues (191 -> 193), config / energy / history kept, boot watchdog gap 201 ms | ✅ |
 | Tester (simulator): `migrating`, `migrate_fail`, `surge_unformatted` faults | PASS after waiting / FAIL with the reason / FAIL | ✅ |
 | Tester full run on hardware, `--release 0.12.2` (report `0281B4376489_20261206-131504`) | **PASS**, no fails: ST-LINK flash, relay OFF/ON all 4, cold power cycle, 120 s soak. `storage_ready`: layout 2, surge READY seq 2. Surge data kept through flash + power cycle (`restored: true`). The relay test made no surge events (no CT spike). heap_min 5096 (0.10.1 tester run: 11376; watch it in the soak) | ✅ |
+| 0.12.3 hourly PQ: first record at the first RTC hour change after boot | `hourly_records` 1, `/api/history?range=1y` returns 1 entry | ✅ |
+| **24 h soak on 0.12.3**, 2026-12-06 13:26 -> 12-07 13:37 (24.2 h), ST-LINK removed at the board; ~13 mA overnight, ~0.6 A load at the start and end | no reboot (uptime continuous, `reset_count` 1, event_seq stayed 221: no BOOT event), heap_min 5096 flat for 24 h, watchdog max gap 203 ms, acq restarts / missed 0, storage and surge write_errors 0, 24 hourly records (one per hour), 0 surge events (load plug in / out made no false event), serial log without errors | ✅ |
 
 Not tested yet: power cut **during** a migration (needs a layout 1 board with a large log: the
 copy takes ~4 s per 1,000 events). Rate limit and `collapsed` records were checked by code review
-only. A storage write during a FOTA upload (same SPI bus) has not been tested either. Also still
-to do: the hourly history writer and the 24 h soak.
+only. A storage write during a FOTA upload (same SPI bus) has not been tested either. Surge
+wear-table values are placeholders until the S4 surge-generator calibration.
+
+## Hourly PQ history (0.12.3)
+
+`pq_history.c` folds each saved minute into an hourly entry per RTC hour (mean of each field,
+lowest `v_min`, highest `v_max`; a field with no data stays `INT16_MIN`). The hour is saved
+(`Storage_SaveHour`, rtc = last second of the hour) when the first minute of the next hour
+arrives, so the record lags up to one minute. Only with a trusted RTC (`Boot_RtcKept`); an RTC
+step backwards drops the open hour; the hour open at a reset is lost. Records are the same
+32-byte `HistRec` as the minute ring, in their own ring at 0x920000 (`Q_HOUR`), counted in
+`storage.hourly_records`. `GET /api/history?range=1y` (12 h buckets) and `range=5y` (3-day
+buckets) read this ring; see `docs/ac-quality.md`. Wear: one write an hour, a full wrap every
+~7.5 years.
 
 ## Tester (`Production/tester`, not in git)
 

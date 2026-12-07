@@ -41,4 +41,4 @@ threshold from 1 s before it until then.
 A CT-only spike classified `switching` has level 0, so it adds to the switching total but not to
 `by_line_switching`.
 
-Not done yet: S3 (storage on chip 2, remote events), then the tester full run and the 24 h soak.
+S3 (storage on chip 2, remote events), the tester full run and the 24 h soak were done afterwards: see `surge-s3-storage.md`.
