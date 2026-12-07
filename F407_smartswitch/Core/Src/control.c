@@ -4,6 +4,7 @@
 #include "debug_log.h"
 #include "supervisor.h"
 #include "storage.h"
+#include "surge.h"
 #include "cmsis_os.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -105,6 +106,7 @@ static bool readBack(void)
 
 static bool writeLatch(uint8_t mask, uint8_t value)
 {
+  Surge_NoteSwitch(mask);   /* contact transients in the next 50 ms are "switching", not surges */
   if (PCA9536_WriteMasked(mask, value) != I2C_BUS_OK) { stateKnown = false; return false; }
   return readBack() && (latch & mask) == (value & mask);
 }
@@ -195,6 +197,7 @@ static void releaseAll(void)
   supersedeCycles(CONTROL_ALL_CHANNELS, 0U, "SUPPLY_LOSS");
   restoreRetry = 0U;
   HAL_RTCEx_BKUPWrite(&hrtc, RTC_BKP_DR1, 0U);
+  Surge_NoteSwitch(CONTROL_ALL_CHANNELS);
   if (PCA9536_WriteMasked(CONTROL_ALL_CHANNELS, 0U) == I2C_BUS_OK && readBack() && latch == 0U) {
     releasePending = false;
     if (wasHigh) {

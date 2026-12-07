@@ -72,6 +72,13 @@ Owner request 2026-11-25: show power quality as graphs so changes are easy to se
   9 fields, entry size 18, period 60 s, count, uptime (s) at the end of the newest entry;
   then the entries, oldest first. The page converts uptime to wall-clock time using
   `fw.uptime_ms` from the status.
+- **Long-term history on flash** (Storage phase and later): every minute entry is also saved
+  to flash chip 1 (minute ring, ~91 days), and since 0.12.3 folded into one entry per RTC hour
+  (hourly ring, ~7.5 years; `docs/surge-s3-storage.md`). `GET /api/history?range=R` returns
+  binary `PQH2` (header: version 2, 9 fields, entry size 22, bucket seconds as u16 at offset 8
+  plus its high 16 bits at offset 10, RTC now at 12; entries: u32 bucket-end RTC + 9 x i16,
+  oldest first). R and bucket: `24h` 60 s, `7d` 10 min, `30d` 30 min, `90d` 1 h (minute ring),
+  `1y` 12 h, `5y` 3 days (hourly ring). The Quality tab has a button for each range.
 - **Waveform**: `GET /api/waveform` = the last mains cycle (128 samples, DC removed) of the
   reference voltage and the CT current, refreshed every second; JSON with
   `v_uv_per_count` / `i_ua_per_count` scales. The page starts the plot at the voltage rising

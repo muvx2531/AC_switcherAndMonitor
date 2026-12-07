@@ -49,12 +49,13 @@ shared by all boards and lives in the untracked `Core/Inc/web_secrets.h`
 (template `web_secrets.example.h`): never commit it, print it or put it in docs.
 
 The Acquisition service (`acquisition.c`, `docs/phase3-acquisition.md`) is the only owner
-of ADC1/ADC2, TIM3 and DMA2 Stream0; read measurements with `Acquisition_GetSnapshot`.
+of ADC1/ADC2/ADC3, TIM3, TIM8 and DMA2 Stream0 (configured by registers, not in the `.ioc`;
+surge S1 `ACQ_FAST`: `docs/surge-s1-fast-adc.md`); read measurements with `Acquisition_GetSnapshot`.
 Phase 4 (`docs/phase4-power.md`): `power.c` owns the ETH (PE0, via `EthProbe_Suspend/Resume`)
 and AMC (PC10) rails; ETH is off while 24 V is absent. Tasks register with the Supervisor by
 calling `Supervisor_TaskHeartbeat` (< 2 s). Five resets within 10 min (also quick reflashes)
 enter safe mode; clear with serial `CLRSAFE`.
-AC power quality (`power_quality.c`, `docs/ac-quality.md`) runs inside the Acquisition task.
+AC power quality (`power_quality.c`, `docs/ac-quality.md`) runs inside the Acquisition task. Surge detection (`surge.c`, docs `surge-s2-detector.md`, `surge-s3-storage.md`): the detector runs in the Acquisition DMA interrupt; events and counters live on flash chip 2 at 0x300000-0x41FFFF and are never reset (no reset command anywhere, D5). Chip 1 is layout 2 since 0.12.2 (event log at 0x520000; older firmware sees it as foreign data: no downgrade).
 Each CLI flash with `mode=UR ... -rst` counts as two resets toward safe mode.
 Bootloader + FOTA (`Bootloader/`, `docs/phase5b-bootloader.md`): the application is linked at
 0x08008000 and needs the bootloader at 0x08000000 (build the bootloader **Release**). The

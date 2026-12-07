@@ -15,9 +15,25 @@
  *   5    | IN6  PA6  CT (Vout_current_sense) | IN13 PC3 VBAT
  *
  * Board option: the AMC3330 isolated voltage sensors may be unpopulated. With
- * ACQ_AMC_FITTED 0 the AC voltage channels report NOT_FITTED and never a number. */
+ * ACQ_AMC_FITTED 0 the AC voltage channels report NOT_FITTED and never a number.
+ *
+ * ACQ_FAST 1 (surge detection, docs/surge-detection-design.md section 2): TIM8 TRGO
+ * triggers the same 5-rank sequence at 128 x f x ACQ_DECIM (~128 kHz), 15-cycle sampling,
+ * and the DMA interrupt averages each ACQ_DECIM sequences into one 6.4 kHz sample, so the
+ * rest of the pipeline still sees 128 samples per cycle. ACQ_FAST 0 = the 0.9.x TIM3 mode. */
 #ifndef ACQ_AMC_FITTED
 #define ACQ_AMC_FITTED 1
+#endif
+
+#ifndef ACQ_FAST
+#define ACQ_FAST 1
+#endif
+#if ACQ_FAST
+#define ACQ_DECIM        20U          /* fast sequences per 6.4 kHz sample */
+#define ACQ_RANK_CYCLES  27.0f        /* 15 sampling + 12 conversion (ADCCLK 21 MHz) */
+#else
+#define ACQ_DECIM        1U
+#define ACQ_RANK_CYCLES  492.0f       /* 480 sampling + 12 conversion */
 #endif
 
 #define ACQ_AC_CHANNELS 4U
@@ -122,5 +138,7 @@ uint64_t Acquisition_EnergyUwh(void);
 float Acquisition_CtPhaseDeg(void);
 const char *Acquisition_EventName(AcqPqEvent e);
 const char *Acquisition_ContactName(AcqPqContact c);
+/* Bench self-test of the surge detector (serial SURGETEST); false if the detector is off. */
+bool Acquisition_SurgeSelfTest(void);
 
 #endif

@@ -20,6 +20,7 @@
 #include "control.h"
 #include "web_auth.h"
 #include "remote_link.h"
+#include "surge.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -58,6 +59,45 @@ static void put(const char *fmt, ...)
 }
 
 static unsigned pin(GPIO_TypeDef *port, uint16_t p) { return HAL_GPIO_ReadPin(port, p) == GPIO_PIN_SET ? 1U : 0U; }
+
+static void putSurgeEvent(const SurgeEvent *e)
+{
+  put("{\"seq\":%lu,\"rtc_s\":%lu,\"up_ms\":%lu,\"type\":\"%s\",\"origin\":\"%s\",\"level\":%u,\"lines\":%u,"
+      "\"negative\":%u,\"on\":%u,\"movs\":%u,\"cm\":%u,\"peak_dv\":%u,\"t_over_us\":%u,\"t_clip_us\":%u,\"wear_ppm\":%lu,"
+      "\"collapsed\":%u}",
+      (unsigned long)e->seq, (unsigned long)e->rtc_s, (unsigned long)e->up_ms, Surge_TypeName(e->type),
+      Surge_OriginName(e->origin), e->level, e->mask, e->negative, e->on_mask, e->mov_mask, e->cm_reason,
+      e->peak_dv, e->t_over_us, e->t_clip_us, (unsigned long)e->wear_ppm, e->collapsed);
+}
+
+/* "surge":{...} in /api/status (docs/web-status-api.md). Counters: [line][level 1..4]. */
+static void putSurge(void)
+{
+  static SurgeStatus g __attribute__((section(".ccmbss")));   /* jsonMutex held: one caller at a time */
+  Surge_GetStatus(&g);
+  put("\"surge\":{\"enabled\":%s,\"lines\":%u,\"blind\":%s,\"blind_s\":%lu,\"total\":%lu,\"switching\":%lu,"
+      "\"cm_suspect\":%lu,\"ignored\":%lu,\"lost\":%lu,\"collapsed\":%lu,\"board_wear\":\"%s\",\"seq\":%lu,"
+      "\"store\":\"%s\",\"restored\":%s,",
+      g.enabled ? "true" : "false", g.en_mask, g.blind ? "true" : "false", (unsigned long)g.blind_s,
+      (unsigned long)g.total_surge, (unsigned long)g.total_switching, (unsigned long)g.cm_suspect,
+      (unsigned long)g.ignored, (unsigned long)g.lost, (unsigned long)g.collapsed, Surge_WearName(g.board_wear),
+      (unsigned long)g.seq, Storage_StateName((StState)g.store), g.restored ? "true" : "false");
+  for (unsigned int t = 0; t < 2U; t++) {
+    put("\"%s\":[", t ? "by_line_switching" : "by_line");
+    for (unsigned int ch = 0; ch < SURGE_LINES; ch++) {
+      const uint32_t *c = t ? g.switching[ch] : g.surge[ch];
+      put("%s[%lu,%lu,%lu,%lu]", ch ? "," : "", (unsigned long)c[0], (unsigned long)c[1], (unsigned long)c[2], (unsigned long)c[3]);
+    }
+    put("],");
+  }
+  put("\"mov\":[");
+  for (unsigned int k = 0; k < SURGE_MOVS; k++)
+    put("%s{\"name\":\"%s\",\"l3\":%lu,\"l4\":%lu,\"wear_ppm\":%lu}", k ? "," : "", Surge_MovNames[k],
+        (unsigned long)g.mov_l3[k], (unsigned long)g.mov_l4[k], (unsigned long)g.mov_wear_ppm[k]);
+  put("],\"last\":");
+  if (g.has_last) putSurgeEvent(&g.last); else put("null");
+  put("},");
+}
 
 static void buildStatus(void)
 {
@@ -161,6 +201,7 @@ static void buildStatus(void)
 
   put("\"amc_diag\":[%u,%u,%u,%u],", pin(DIAG_S1_GPIO_Port, DIAG_S1_Pin), pin(DIAG_S2_GPIO_Port, DIAG_S2_Pin),
       pin(DIAG_S3_GPIO_Port, DIAG_S3_Pin), pin(DIAG_S4_GPIO_Port, DIAG_S4_Pin));
+  putSurge();
 
   put("\"flash\":[");
   for (unsigned int i = 0; i < 2U; i++)
@@ -172,13 +213,19 @@ static void buildStatus(void)
   StConfig sc;
   Storage_GetStatus(&st);
   Storage_GetConfig(&sc);
-  put("\"storage\":{\"state\":\"%s\",\"event_seq\":%lu,\"history_records\":%lu,\"energy_saved_mwh\":%lu,"
-      "\"dropped\":%lu,\"write_errors\":%lu,\"config\":{\"seq\":%lu,\"amc\":%d,\"ct_phase_cdeg\":%d},"
-      "\"amc_active\":%s,\"rtc_s\":%lu,\"rtc_kept\":%s},",
-      Storage_StateName(st.state), (unsigned long)st.event_seq, (unsigned long)st.history_records,
-      (unsigned long)(st.energy_uwh_saved / 1000U), (unsigned long)st.dropped, (unsigned long)st.write_errors,
+  put("\"storage\":{\"state\":\"%s\",\"layout\":%lu,\"event_seq\":%lu,\"history_records\":%lu,\"energy_saved_mwh\":%lu,"
+      "\"hourly_records\":%lu,\"dropped\":%lu,\"write_errors\":%lu,\"config\":{\"seq\":%lu,\"amc\":%d,\"ct_phase_cdeg\":%d},"
+      "\"amc_active\":%s,\"rtc_s\":%lu,\"rtc_kept\":%s,"
+      "\"surge\":{\"state\":\"%s\",\"event_seq\":%lu,\"checkpoint_seq\":%lu,\"write_errors\":%lu}},",
+      Storage_StateName(st.state), (unsigned long)st.layout, (unsigned long)st.event_seq, (unsigned long)st.history_records,
+      (unsigned long)(st.energy_uwh_saved / 1000U), (unsigned long)st.hourly_records, (unsigned long)st.dropped,
+      (unsigned long)st.write_errors,
+
       (unsigned long)sc.seq, sc.amc_fitted == 0xFFU ? -1 : (int)sc.amc_fitted, (int)sc.ct_phase_cdeg,
-      Acquisition_AmcFitted() ? "true" : "false", (unsigned long)Boot_RtcSeconds(), Boot_RtcKept() ? "true" : "false");
+      Acquisition_AmcFitted() ? "true" : "false", (unsigned long)Boot_RtcSeconds(), Boot_RtcKept() ? "true" : "false",
+      Storage_StateName(st.surge_state), (unsigned long)st.surge_seq, (unsigned long)st.surge_ck_seq,
+      (unsigned long)st.surge_write_errors);
+
 
   RemoteStatus rs;
   RemoteLink_GetStatus(&rs);
@@ -425,9 +472,37 @@ static void buildEvents(const char *q)
   put("]}");
 }
 
+/* GET /api/surge[?n=N][&before=SEQ]: surge events, newest first (jsonMutex held). Without
+ * before: the RAM list (includes self-test events, seq 0). With before: flash chip 2, up to 50. */
+static void buildSurge(const char *q)
+{
+  uint32_t want = SURGE_RECENT, before = 0U;
+  const char *p = strstr(q, "n=");
+  if (p != NULL) want = (uint32_t)atoi(p + 2);
+  p = strstr(q, "before=");
+  if (p != NULL) before = (uint32_t)strtoul(p + 7, NULL, 10);
+  uint32_t cap = before ? 50U : SURGE_RECENT;
+  if (want == 0U || want > cap) want = cap;
+  jsonLen = 0U; jsonOverflow = false;
+  put("{\"rtc_s\":%lu,\"uptime_ms\":%lu,\"last_seq\":%lu,\"events\":[", (unsigned long)Boot_RtcSeconds(),
+      (unsigned long)(xTaskGetTickCount() * portTICK_PERIOD_MS), (unsigned long)Storage_SurgeLastSeq());
+  SurgeEvent e;
+  if (before) {
+    for (uint32_t i = 0; i < want && before > 1U; i++) {
+      if (Storage_ReadSurgeBefore(before, &e, 1U) != 1U) break;
+      if (i) put(",");
+      putSurgeEvent(&e);
+      before = e.seq;
+    }
+  } else
+    for (uint32_t i = 0; i < want && Surge_GetRecentAt(i, &e); i++) { if (i) put(","); putSurgeEvent(&e); }
+  put("]}");
+}
+
+
 /* History aggregation into time buckets, streamed as binary "PQH2":
  * 16-byte header "PQH2", u8 version 2, u8 fields 9, u8 entry size 22, u8 0, u16 bucket s,
- * u16 0, u32 RTC now (s since 2000); then entries u32 bucket end RTC + 9 x i16, oldest first.
+ * u16 bucket s >> 16, u32 RTC now (s since 2000); then entries u32 bucket end RTC + 9 x i16, oldest first.
  * Chunked transfer (length unknown in advance). */
 typedef struct {
   HttpConnection *c;
@@ -487,10 +562,15 @@ static error_t sendHistory2(HttpConnection *connection)
   if (strstr(q, "range=7d")) { span = 7U * 86400U; bucket = 600U; }
   else if (strstr(q, "range=30d")) { span = 30U * 86400U; bucket = 1800U; }
   else if (strstr(q, "range=90d")) { span = 90U * 86400U; bucket = 3600U; }
+  bool hourly = false;                         /* longer ranges: hourly records (layout 2) */
+  if (strstr(q, "range=1y")) { span = 366U * 86400U; bucket = 43200U; hourly = true; }
+  else if (strstr(q, "range=5y")) { span = 5U * 366U * 86400U; bucket = 259200U; hourly = true; }
   uint32_t now = Boot_RtcSeconds();
   memset(&g, 0, sizeof(g));
   g.c = connection; g.bucket = bucket; g.key = UINT32_MAX; g.mn = INT16_MAX; g.mx = INT16_MIN;
-  uint8_t hdr[16] = { 'P', 'Q', 'H', '2', 2U, 9U, 22U, 0U, (uint8_t)bucket, (uint8_t)(bucket >> 8), 0U, 0U };
+  /* bucket: u16 at 8 (as before) and its high 16 bits at 10 (0 for buckets < 65536 s) */
+  uint8_t hdr[16] = { 'P', 'Q', 'H', '2', 2U, 9U, 22U, 0U, (uint8_t)bucket, (uint8_t)(bucket >> 8),
+                      (uint8_t)(bucket >> 16), (uint8_t)(bucket >> 24) };
   memcpy(&hdr[12], &now, 4);
   connection->response.statusCode = 200;
   connection->response.contentType = "application/octet-stream";
@@ -502,7 +582,9 @@ static error_t sendHistory2(HttpConnection *connection)
     StStatus st;
     Storage_GetStatus(&st);
     uint32_t from = now > span ? now - span : 0U;
-    if (st.state == ST_STATE_READY && st.history_records > 0U) {
+    if (hourly) {
+      if (st.state == ST_STATE_READY) (void)Storage_ReadHourly(from, aggCallback, &g);
+    } else if (st.state == ST_STATE_READY && st.history_records > 0U) {
       (void)Storage_ReadHistory(from, aggCallback, &g);
     } else {
       /* no flash history: the RAM ring (uptime based) mapped onto RTC time */
@@ -687,6 +769,14 @@ static error_t requestCallback(HttpConnection *connection, const char_t *uri)
     if (xSemaphoreTake(jsonMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
       return httpSendErrorResponse(connection, 503, "Busy");
     buildEvents(connection->request.queryString);
+    error_t error = jsonOverflow ? httpSendErrorResponse(connection, 500, "Too large") : sendJson(connection, json, jsonLen);
+    xSemaphoreGive(jsonMutex);
+    return error;
+  }
+  if (get && strcmp(uri, "/api/surge") == 0) {
+    if (xSemaphoreTake(jsonMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+      return httpSendErrorResponse(connection, 503, "Busy");
+    buildSurge(connection->request.queryString);
     error_t error = jsonOverflow ? httpSendErrorResponse(connection, 500, "Too large") : sendJson(connection, json, jsonLen);
     xSemaphoreGive(jsonMutex);
     return error;

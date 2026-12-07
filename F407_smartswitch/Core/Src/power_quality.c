@@ -17,7 +17,7 @@
 #define V_PER_COUNT      (3.0f / 4096.0f * 200.1f)   /* line volts per (P-N) count */
 #define A_PER_COUNT      0.00733f                     /* CT amps per count (SCT-013-010) */
 #define ADC_CLK_HZ       21000000.0f
-#define RANK_CYCLES      492.0f                       /* 480 sampling + 12 conversion */
+#define RANK_CYCLES      ACQ_RANK_CYCLES              /* ADCCLK cycles between ranks */
 #define ZC_HYST_COUNTS   150.0f                       /* ~22 V: arm the next zero crossing */
 #define MIN_I_FOR_SHAPE  0.1f                         /* A: below this THD-I and PF are noise */
 #define LIVE_V           50.0f                        /* a line above this has voltage */
@@ -29,6 +29,15 @@
 #define CONTACT_PERSIST  2U                           /* windows */
 
 static float cosT[N_CYCLE], sinT[N_CYCLE];
+/* ACQ_FAST: each 6.4 kHz sample is the mean of ACQ_DECIM fast samples, a boxcar whose
+ * gain at harmonic k is sin(pi k / 128) / (D sin(pi k / (128 D))) (0.938 at h25).
+ * Harmonic amplitudes and P are divided by it; 1.0 when ACQ_DECIM is 1. */
+static float hGainInv[H + 1];
+#if ACQ_FAST
+#define SYNC_TOL_HZ      0.03f    /* TIM8 ARR step is 0.04 Hz at 50 Hz */
+#else
+#define SYNC_TOL_HZ      0.02f
+#endif
 
 typedef struct {
   float vRe[H + 1], vIm[H + 1], iRe[H + 1], iIm[H + 1];
@@ -49,6 +58,8 @@ static bool freqValid;
 
 /* events */
 static AcqPqEvent evState;
+static volatile uint32_t lastDipMs;   /* last half-cycle with the supply below the sag threshold */
+static volatile bool dipSeen;
 static AcqPqEventRecord evRec;
 static uint32_t sagCount, swellCount, intrCount;
 static bool eventsActive;
@@ -62,6 +73,11 @@ void Pq_Init(void)
   for (unsigned int n = 0; n < N_CYCLE; n++) {
     cosT[n] = cosf(2.0f * 3.14159265f * (float)n / (float)N_CYCLE);
     sinT[n] = sinf(2.0f * 3.14159265f * (float)n / (float)N_CYCLE);
+  }
+  for (unsigned int k = 0; k <= H; k++) {
+    float x = 3.14159265f * (float)k / (float)N_CYCLE;
+    float g = k == 0U || ACQ_DECIM == 1U ? 1.0f : sinf(x) / ((float)ACQ_DECIM * sinf(x / (float)ACQ_DECIM));
+    hGainInv[k] = 1.0f / g;
   }
   memset(&acc, 0, sizeof(acc));
   ws.ref_line = -1;
@@ -184,6 +200,7 @@ void Pq_HalfDone(bool contiguous, uint32_t nowMs)
 
   if (supply < acc.supplyMin) acc.supplyMin = supply;
   if (supply > acc.supplyMax) acc.supplyMax = supply;
+  if (supply < SAG_START) { lastDipMs = nowMs; dipSeen = true; }
 
   switch (evState) {
     case PQ_EV_NONE:
@@ -256,13 +273,13 @@ void Pq_EndWindow(uint32_t n, float fs, float vRefRms, float iRms, bool ctValid,
   out->freq_valid = freqValid;
   out->freq_mhz = freqValid ? (uint32_t)(lastFreq * 1000.0f + 0.5f) : 0U;
   out->ref_line = (int8_t)ws.ref_line;
-  out->synced = freqValid && fabsf(fs / (float)N_CYCLE - lastFreq) < 0.02f;
+  out->synced = freqValid && fabsf(fs / (float)N_CYCLE - lastFreq) < SYNC_TOL_HZ;
 
   float scale = 2.0f / (float)n;           /* DFT bin -> peak amplitude */
   float vA[H + 1], iA[H + 1];
   for (unsigned int k = 1; k <= H; k++) {
-    vA[k] = scale * sqrtf(acc.vRe[k] * acc.vRe[k] + acc.vIm[k] * acc.vIm[k]);
-    iA[k] = scale * sqrtf(acc.iRe[k] * acc.iRe[k] + acc.iIm[k] * acc.iIm[k]);
+    vA[k] = hGainInv[k] * scale * sqrtf(acc.vRe[k] * acc.vRe[k] + acc.vIm[k] * acc.vIm[k]);
+    iA[k] = hGainInv[k] * scale * sqrtf(acc.iRe[k] * acc.iRe[k] + acc.iIm[k] * acc.iIm[k]);
   }
 
   /* voltage shape */
@@ -293,8 +310,9 @@ void Pq_EndWindow(uint32_t n, float fs, float vRefRms, float iRms, bool ctValid,
     float p = 0.0f, q1 = 0.0f, ang1 = 0.0f;
     for (unsigned int k = 1; k <= H; k++) {
       /* X = scale * (Re - j Im) */
-      float vr = scale * acc.vRe[k], vi = -scale * acc.vIm[k];
-      float ir = scale * acc.iRe[k], ii = -scale * acc.iIm[k];
+      float sk = scale * hGainInv[k];
+      float vr = sk * acc.vRe[k], vi = -sk * acc.vIm[k];
+      float ir = sk * acc.iRe[k], ii = -sk * acc.iIm[k];
       float th = (float)k * theta1, ct = cosf(th), st = sinf(th);
       float cr = ir * ct + ii * st, ci = ii * ct - ir * st;   /* I * e^{-j th} */
       p += 0.5f * (vr * cr + vi * ci);                       /* Re(V conj(I)) / 2 */
@@ -344,4 +362,9 @@ uint32_t Pq_NextArr(uint32_t nominalArr, uint32_t timerHz)
   uint32_t a = (uint32_t)(arr + 0.5f);
   uint32_t lo = nominalArr - nominalArr / 10U, hi = nominalArr + nominalArr / 10U;
   return a < lo ? lo : a > hi ? hi : a;
+}
+
+bool Pq_DipSince(uint32_t sinceMs)
+{
+  return dipSeen && (int32_t)(lastDipMs - sinceMs) >= 0;
 }

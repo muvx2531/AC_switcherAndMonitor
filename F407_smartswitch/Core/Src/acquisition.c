@@ -4,6 +4,7 @@
 #include "power_quality.h"
 #include "pq_history.h"
 #include "storage.h"
+#include "surge.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -29,6 +30,13 @@
 #define ADC_HIGH_RAIL    4087U
 #define TIM3_ARR         (84000000U / SAMPLE_HZ - 1U)   /* APB1 timer clock 84 MHz */
 #define ADC_EXTSEL_T3_TRGO 8U
+#if ACQ_FAST
+#define TIM8_HZ          168000000U                     /* APB2 timer clock */
+#define TIM8_ARR         (TIM8_HZ / (SAMPLE_HZ * ACQ_DECIM) - 1U)   /* 1311: ~128 kHz */
+#define ADC_EXTSEL_T8_TRGO 14U
+#define FAST_HALF_SEQ    160U                           /* 1.25 ms = 8 decimated samples */
+#define FAST_WORDS       (2U * FAST_HALF_SEQ * RANKS)
+#endif
 
 /* Nominal scaling (VREF+ = 3.000 V). cal_version 0 = not calibrated. */
 #define VOLT_PER_COUNT   (3.0f / 4096.0f)
@@ -36,8 +44,27 @@
 #define CT_MA_PER_COUNT  7.33f
 #define FAILSAFE_COUNTS  (-2730)                             /* (P-N) < -2.0 V: AMC fail-safe */
 
-/* DMA target: plain SRAM (.bss), never CCM. One word = ADC2 << 16 | ADC1. */
+/* 6.4 kHz samples, one word = ADC2 << 16 | ADC1. ACQ_FAST 0: DMA target (plain SRAM,
+ * never CCM). ACQ_FAST 1: written by the DMA interrupt from fastBuf (the DMA target). */
 static volatile uint32_t buf[BUF_WORDS] __attribute__((aligned(4)));
+#if ACQ_FAST
+static volatile uint32_t fastBuf[FAST_WORDS] __attribute__((aligned(4)));
+static uint32_t slowPos;                 /* next sample slot in buf, 0 .. 2 x HALF_SAMPLES - 1 */
+static volatile uint32_t railBits;       /* bit ch: line P/N hit a rail, bit 4: CT (ISR -> task) */
+static volatile uint32_t isrCycMax, isrCycSum, isrCalls;   /* DMA interrupt cost (DWT cycles) */
+/* Surge detector (ISR side). fastSeq = index of the first fast sequence of the next DMA half. */
+static volatile uint32_t fastSeq;
+static volatile uint8_t surgeEnMask;     /* lines to watch, set by the task (0 = detector off) */
+static SurgeRaw det;                     /* event being built */
+static bool detActive, detQuiet;         /* detQuiet: after a forced end, wait for 10 ms below threshold */
+static uint32_t detLastOver;             /* last fast sample above threshold (any line) */
+static uint16_t detRun[ACQ_AC_CHANNELS]; /* consecutive samples above threshold per line */
+static uint8_t ctRun;                    /* consecutive DMA halves with the CT at a rail */
+static volatile uint8_t surgeTestHalves; /* > 0: self-test, threshold lowered for this many halves */
+#define SURGE_Q 8U
+static SurgeRaw surgeQ[SURGE_Q];
+static volatile uint32_t surgeQHead, surgeQTail, surgeQLost;
+#endif
 
 static TaskHandle_t task;
 static StaticTask_t tcb;
@@ -75,6 +102,9 @@ static float windowFs = (float)SAMPLE_HZ;
 static void hwStop(void)
 {
   TIM3->CR1 &= ~TIM_CR1_CEN;
+#if ACQ_FAST
+  TIM8->CR1 &= ~TIM_CR1_CEN;
+#endif
   DMA2_Stream0->CR &= ~DMA_SxCR_EN;
   for (unsigned int i = 0; i < 10000U && (DMA2_Stream0->CR & DMA_SxCR_EN); i++) { }
   ADC1->CR2 &= ~ADC_CR2_ADON;
@@ -89,6 +119,9 @@ static void hwStart(void)
   __HAL_RCC_ADC1_CLK_ENABLE();
   __HAL_RCC_ADC2_CLK_ENABLE();
   __HAL_RCC_TIM3_CLK_ENABLE();
+#if ACQ_FAST
+  __HAL_RCC_TIM8_CLK_ENABLE();
+#endif
   __HAL_RCC_DMA2_CLK_ENABLE();
   hwStop();
 
@@ -96,16 +129,34 @@ static void hwStart(void)
    * continuous DMA requests, dual regular simultaneous. */
   ADC123_COMMON->CCR = ADC_CCR_ADCPRE_0 | ADC_CCR_DMA_1 | ADC_CCR_DDS | ADC_CCR_MULTI_2 | ADC_CCR_MULTI_1;
 
+#if ACQ_FAST
+  /* 15-cycle sampling on every channel: 5 x 27 / 21 MHz = 6.43 us, below the 7.10 us
+   * trigger period at the highest tracked frequency (55 Hz). */
+  ADC1->SMPR1 = ADC2->SMPR1 = 0x01249249U;
+  ADC1->SMPR2 = ADC2->SMPR2 = 0x09249249U;
+#else
   /* 480-cycle sampling on every channel: 5 x 492 / 21 MHz = 117 us < 156 us period.
    * Long sampling suits the ~37 kOhm VBAT divider and the CT/AMC RC filters. */
   ADC1->SMPR1 = ADC2->SMPR1 = 0x07FFFFFFU;
   ADC1->SMPR2 = ADC2->SMPR2 = 0x3FFFFFFFU;
+#endif
   ADC1->CR1 = ADC2->CR1 = ADC_CR1_SCAN;
   ADC1->SQR1 = ADC2->SQR1 = (RANKS - 1U) << ADC_SQR1_L_Pos;
   ADC1->SQR2 = ADC2->SQR2 = 0U;
   ADC1->SQR3 = (10U << 0) | (0U << 5) | (4U << 10) | (8U << 15) | (6U << 20);
+#if ACQ_FAST
+  /* rank 5 of ADC2 repeats N1 (low impedance) instead of VBAT: converting the ~36 kOhm VBAT
+   * divider 128,000 times a second loads it (sample-cap charge, ~2 % low). VBAT is read
+   * by ADC3, slowly, in finishWindow(). */
+  ADC2->SQR3 = (12U << 0) | (3U << 5) | (5U << 10) | (9U << 15) | (12U << 20);
+#else
   ADC2->SQR3 = (12U << 0) | (3U << 5) | (5U << 10) | (9U << 15) | (13U << 20);
+#endif
+#if ACQ_FAST
+  ADC1->CR2 = ADC_CR2_EXTEN_0 | (ADC_EXTSEL_T8_TRGO << ADC_CR2_EXTSEL_Pos);  /* master: TIM8 TRGO rising */
+#else
   ADC1->CR2 = ADC_CR2_EXTEN_0 | (ADC_EXTSEL_T3_TRGO << ADC_CR2_EXTSEL_Pos);  /* master: TIM3 TRGO rising */
+#endif
   ADC2->CR2 = 0U;                                                          /* slave follows master */
   ADC1->CR2 |= ADC_CR2_ADON;
   ADC2->CR2 |= ADC_CR2_ADON;
@@ -115,8 +166,28 @@ static void hwStart(void)
   dmaError = false;
   DMA2_Stream0->CR = 0U;
   DMA2_Stream0->PAR = (uint32_t)&ADC123_COMMON->CDR;
+#if ACQ_FAST
+  __HAL_RCC_ADC3_CLK_ENABLE();
+  ADC3->CR2 = 0U;
+  ADC3->CR1 = 0U;
+  ADC3->SMPR1 = 7U << ((13U - 10U) * 3U);         /* IN13 (PC3, VBAT): 480 cycles */
+  ADC3->SQR1 = 0U;                                 /* one conversion */
+  ADC3->SQR3 = 13U;
+  ADC3->CR2 = ADC_CR2_ADON;
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;   /* DWT cycle counter for the ISR cost */
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  slowPos = 0U;
+  railBits = 0U;
+  detActive = false;                 /* an event cut by a restart is dropped */
+  detQuiet = false;
+  ctRun = 0U;
+  for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) detRun[ch] = 0U;
+  DMA2_Stream0->M0AR = (uint32_t)fastBuf;
+  DMA2_Stream0->NDTR = FAST_WORDS;
+#else
   DMA2_Stream0->M0AR = (uint32_t)buf;
   DMA2_Stream0->NDTR = BUF_WORDS;
+#endif
   DMA2_Stream0->FCR = 0U;   /* direct mode */
   DMA2_Stream0->CR = (0U << DMA_SxCR_CHSEL_Pos) | DMA_SxCR_PL_1 | DMA_SxCR_MSIZE_1 | DMA_SxCR_PSIZE_1 |
       DMA_SxCR_MINC | DMA_SxCR_CIRC | DMA_SxCR_HTIE | DMA_SxCR_TCIE | DMA_SxCR_TEIE | DMA_SxCR_DMEIE;
@@ -124,6 +195,17 @@ static void hwStart(void)
   HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
   DMA2_Stream0->CR |= DMA_SxCR_EN;
 
+#if ACQ_FAST
+  TIM8->CR1 = 0U;
+  TIM8->PSC = 0U;
+  TIM8->RCR = 0U;
+  TIM8->ARR = TIM8_ARR;
+  TIM8->CR2 = TIM_CR2_MMS_1;     /* update event -> TRGO */
+  TIM8->EGR = TIM_EGR_UG;
+  TIM8->SR = 0U;
+  TIM8->CR1 = TIM_CR1_ARPE | TIM_CR1_CEN;   /* ARR preloaded: frequency tracking changes it glitch-free */
+  windowFs = (float)TIM8_HZ / (float)(TIM8_ARR + 1U) / (float)ACQ_DECIM;
+#else
   TIM3->CR1 = 0U;
   TIM3->PSC = 0U;
   TIM3->ARR = TIM3_ARR;
@@ -132,19 +214,161 @@ static void hwStart(void)
   TIM3->SR = 0U;
   TIM3->CR1 = TIM_CR1_ARPE | TIM_CR1_CEN;   /* ARR preloaded: frequency tracking changes it glitch-free */
   windowFs = (float)SAMPLE_HZ;
+#endif
 }
+
+#if ACQ_FAST
+/* Average every ACQ_DECIM fast sequences of one DMA half into one 6.4 kHz sample in buf.
+ * Packed words (ADC2 << 16 | ADC1) are summed in two groups of 10 (10 x 4095 fits 16 bits,
+ * no carry between the halves). Rails are checked on every fast sample with the Cortex-M4
+ * saturating SIMD subtract (non-zero half = above HIGH or below LOW), so OUT_OF_RANGE keeps
+ * its 0.9.x meaning; rank 5 checks only the CT half. Returns true when a 64-sample half of
+ * buf is complete. Built with -O2 even in the -O0 Debug build: it runs 800 times per second.
+ * The half being read is not the one the DMA is writing, so plain reads are safe. */
+#define RAIL_HI  ((uint32_t)ADC_HIGH_RAIL - 1U) * 0x00010001U   /* > 4086: high rail */
+#define RAIL_LO  ((uint32_t)ADC_LOW_RAIL + 1U) * 0x00010001U    /* < 9: low rail */
+#define SURGE_PRE (SURGE_PRE_COUNTS * 0x00010001U)              /* P or N far from mid-scale */
+#define SUM10(sfx)   for (unsigned int s = 0; s < ACQ_DECIM / 2U; s++, q += RANKS) {     uint32_t w0 = q[0], w1 = q[1], w2 = q[2], w3 = q[3], w4 = q[4];     s0##sfx += w0; s1##sfx += w1; s2##sfx += w2; s3##sfx += w3; s4##sfx += w4;     r0 |= __UQSUB16(w0, RAIL_HI) | __UQSUB16(RAIL_LO, w0);     r1 |= __UQSUB16(w1, RAIL_HI) | __UQSUB16(RAIL_LO, w1);     r2 |= __UQSUB16(w2, RAIL_HI) | __UQSUB16(RAIL_LO, w2);     r3 |= __UQSUB16(w3, RAIL_HI) | __UQSUB16(RAIL_LO, w3);     r4 |= __UQSUB16(w4, RAIL_HI) | __UQSUB16(RAIL_LO, w4);     pre |= __UQSUB16(w0, SURGE_PRE) | __UQSUB16(w1, SURGE_PRE) | __UQSUB16(w2, SURGE_PRE) | __UQSUB16(w3, SURGE_PRE);   }
+static void surgePush(uint8_t extraFlags)
+{
+  uint32_t h = surgeQHead;
+  if (h - surgeQTail >= SURGE_Q) { surgeQLost++; return; }
+  surgeQ[h % SURGE_Q] = det;
+  surgeQ[h % SURGE_Q].flags |= extraFlags;
+  surgeQHead = h + 1U;
+}
+
+/* Surge detector, one DMA half (FAST_HALF_SEQ sequences). The exact per-sample pass runs only
+ * when some P or N was far from mid-scale (pre) or an event is open; otherwise the half is
+ * known to be below threshold. docs/surge-detection-design.md section 3. */
+__attribute__((optimize("O2")))
+static void surgeHalf(const uint32_t *q, bool pre, bool ctRail)
+{
+  uint32_t base = fastSeq, en = surgeEnMask;
+  fastSeq = base + FAST_HALF_SEQ;
+  if (en == 0U) { detActive = false; detQuiet = false; ctRun = 0U; return; }
+  int32_t th = SURGE_TH_COUNTS;
+  bool test = surgeTestHalves != 0U && !detQuiet && (!detActive || (det.flags & SURGE_RAW_TEST));
+  if (test) { th = SURGE_TEST_COUNTS; surgeTestHalves--; pre = true; }
+  if (pre || detActive || detQuiet) {
+    for (unsigned int i = 0; i < FAST_HALF_SEQ; i++, q += RANKS) {
+      uint32_t seq = base + i, m = 0U;
+      for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) {
+        uint32_t w = q[ch];
+        int32_t d = (int32_t)(w & 0xFFFFU) - (int32_t)(w >> 16);
+        int32_t a = d < 0 ? -d : d;
+        if (a < th || !(en & (1U << ch))) { detRun[ch] = 0U; continue; }
+        m |= 1U << ch;
+        if (detQuiet) continue;
+        if (!detActive) {
+          memset(&det, 0, sizeof(det));
+          det.start_seq = seq;
+          detActive = true;
+          if (test) det.flags |= SURGE_RAW_TEST;
+        }
+        if (!(det.mask_all & (1U << ch)) && d < 0) det.negative |= (uint8_t)(1U << ch);
+        det.mask_all |= (uint8_t)(1U << ch);
+        if (seq - det.start_seq <= 1U) det.mask_first |= (uint8_t)(1U << ch);
+        if ((uint32_t)a > det.peak[ch]) det.peak[ch] = (uint16_t)a;
+        if (det.over[ch] < 0xFFFFU) det.over[ch]++;
+        if (a >= SURGE_CLIP_COUNTS && det.clip[ch] < 0xFFFFU) det.clip[ch]++;
+        if (++detRun[ch] > SURGE_STUCK_SEQ) det.flags |= SURGE_RAW_STUCK;
+      }
+      if (m) { detLastOver = seq; if (detActive) det.end_seq = seq; }
+    }
+  }
+  uint32_t end = base + FAST_HALF_SEQ;
+  if (detActive) {
+    if (ctRail) det.flags |= SURGE_RAW_CT;
+    if (end - detLastOver >= SURGE_HOLD_SEQ) { surgePush(0U); detActive = false; }
+    else if (end - det.start_seq >= SURGE_MAX_SEQ) { surgePush(SURGE_RAW_FORCED); detActive = false; detQuiet = true; }
+  } else if (detQuiet && end - detLastOver >= SURGE_HOLD_SEQ) detQuiet = false;
+  /* CT-only spike: CT at a rail for one half (<= 1.25 ms) with no voltage event. Longer runs
+   * (inrush of a load) are ignored. */
+  if (ctRail) { if (ctRun < 255U) ctRun++; }
+  else {
+    if (ctRun == 1U && !detActive && !detQuiet) {
+      memset(&det, 0, sizeof(det));
+      det.start_seq = det.end_seq = end - FAST_HALF_SEQ;
+      surgePush(SURGE_RAW_CT_ONLY | SURGE_RAW_CT);
+    }
+    ctRun = 0U;
+  }
+}
+
+static inline uint32_t avgPacked(uint32_t x, uint32_t y)
+{
+  uint32_t lo = (x & 0xFFFFU) + (y & 0xFFFFU), hi = (x >> 16) + (y >> 16);
+  return (((hi + ACQ_DECIM / 2U) / ACQ_DECIM) << 16) | ((lo + ACQ_DECIM / 2U) / ACQ_DECIM);
+}
+__attribute__((optimize("O2")))
+static bool decimate(const volatile uint32_t *p)
+{
+  const uint32_t *q = (const uint32_t *)p;
+  bool halfDone = false;
+  uint32_t r0 = 0U, r1 = 0U, r2 = 0U, r3 = 0U, r4 = 0U, pre = 0U;
+  for (unsigned int g = 0; g < FAST_HALF_SEQ / ACQ_DECIM; g++) {
+    uint32_t s0a = 0U, s1a = 0U, s2a = 0U, s3a = 0U, s4a = 0U;
+    uint32_t s0b = 0U, s1b = 0U, s2b = 0U, s3b = 0U, s4b = 0U;
+    SUM10(a)
+    SUM10(b)
+    volatile uint32_t *o = &buf[slowPos * RANKS];
+    o[0] = avgPacked(s0a, s0b); o[1] = avgPacked(s1a, s1b); o[2] = avgPacked(s2a, s2b);
+    o[3] = avgPacked(s3a, s3b); o[4] = avgPacked(s4a, s4b);
+    if (++slowPos == HALF_SAMPLES) halfDone = true;
+    else if (slowPos == 2U * HALF_SAMPLES) { slowPos = 0U; halfDone = true; }
+  }
+  railBits |= (r0 ? 1U : 0U) | (r1 ? 2U : 0U) | (r2 ? 4U : 0U) | (r3 ? 8U : 0U) | ((r4 & 0xFFFFU) ? 16U : 0U);
+  surgeHalf((const uint32_t *)p, pre != 0U, (r4 & 0xFFFFU) != 0U);
+  return halfDone;
+}
+#endif
 
 void DMA2_Stream0_IRQHandler(void)
 {
   uint32_t isr = DMA2->LISR;
   DMA2->LIFCR = isr & (DMA_LISR_FEIF0 | DMA_LISR_DMEIF0 | DMA_LISR_TEIF0 | DMA_LISR_HTIF0 | DMA_LISR_TCIF0);
   if (isr & (DMA_LISR_TEIF0 | DMA_LISR_DMEIF0)) dmaError = true;
+#if ACQ_FAST
+  uint32_t t0 = DWT->CYCCNT;
+  bool ht = (isr & DMA_LISR_HTIF0) != 0U, tc = (isr & DMA_LISR_TCIF0) != 0U;
+  bool notify = false;
+  if (ht && tc) dmaError = true;            /* this interrupt was late: a fast half was lost, resync */
+  else if (ht || tc) {
+    if (decimate(&fastBuf[(tc ? 1U : 0U) * FAST_HALF_SEQ * RANKS])) { halvesDone++; notify = true; }
+  }
+  uint32_t dt = DWT->CYCCNT - t0;
+  isrCycSum += dt;
+  isrCalls++;
+  if (dt > isrCycMax) isrCycMax = dt;
+  if (!notify && !dmaError) return;
+#else
   if (isr & DMA_LISR_HTIF0) halvesDone++;
   if (isr & DMA_LISR_TCIF0) halvesDone++;
+#endif
   BaseType_t woken = pdFALSE;
   if (task != NULL) vTaskNotifyGiveFromISR(task, &woken);
   portYIELD_FROM_ISR(woken);
 }
+
+#if ACQ_FAST
+/* VBAT on ADC3, software-started (ADC3 is independent of the ADC1/ADC2 dual mode).
+ * n conversions of 23.4 us each; bounded wait. Returns the sum, 0 if the ADC does not answer. */
+static uint32_t vbatRead(uint32_t n)
+{
+  uint32_t sum = 0U;
+  for (uint32_t i = 0; i < n; i++) {
+    ADC3->SR = 0U;
+    ADC3->CR2 |= ADC_CR2_SWSTART;
+    unsigned int k = 0;
+    while (!(ADC3->SR & ADC_SR_EOC) && k < 20000U) k++;
+    if (k >= 20000U) return 0U;
+    sum += ADC3->DR & 0xFFFU;
+  }
+  return sum;
+}
+#define VBAT_READS 16U
+#endif
 
 /* ---- processing ---------------------------------------------------------- */
 
@@ -152,6 +376,14 @@ void DMA2_Stream0_IRQHandler(void)
 static void accumulate(unsigned int half, uint32_t base, bool contiguous)
 {
   const volatile uint32_t *p = &buf[half * HALF_SAMPLES * RANKS];
+#if ACQ_FAST
+  taskENTER_CRITICAL();
+  uint32_t rb = railBits;
+  railBits = 0U;
+  taskEXIT_CRITICAL();
+  for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) if (rb & (1U << ch)) win.rail[ch] = true;
+  if (rb & (1U << 4)) win.ctRail = true;
+#endif
   for (unsigned int s = 0; s < HALF_SAMPLES; s++, p += RANKS) {
     int32_t dv[ACQ_AC_CHANNELS];
     for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) {
@@ -194,10 +426,52 @@ static bool readDiag(unsigned int ch)
 }
 
 /* nextIdx: absolute index of the first sample of the next window. */
+static TickType_t railOnSince;
+static bool railWasOn;
+
+#if ACQ_FAST
+/* Task side of the surge detector, once per 10 ms half: which lines to watch (AMC fitted,
+ * rail on and settled, DIAG high: design 3.1) and hand the interrupt's records to surge.c. */
+static void surgeService(void)
+{
+  TickType_t now = xTaskGetTickCount();
+  bool railOn = (En_3v3_AMC_GPIO_Port->ODR & En_3v3_AMC_Pin) != 0U;
+  if (railOn && !railWasOn) railOnSince = now;
+  railWasOn = railOn;
+  uint8_t en = 0U;
+  if (amcFitted && railOn && now - railOnSince >= pdMS_TO_TICKS(RAIL_SETTLE_MS))
+    for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) if (readDiag(ch)) en |= (uint8_t)(1U << ch);
+  surgeEnMask = en;
+  float fastHz = windowFs * (float)ACQ_DECIM;
+  /* A CT-only spike is held 300 ms and dropped if the supply dipped from 1 s before it to then:
+   * cutting or restoring the AC (fan inrush, contact arcing) puts the CT on a rail. */
+  static SurgeRaw ctPend;
+  static uint32_t ctPendMs;
+  static bool ctPendHas;
+  uint32_t nowMs = (uint32_t)(now * portTICK_PERIOD_MS);
+  while (surgeQTail != surgeQHead) {
+    SurgeRaw r = surgeQ[surgeQTail % SURGE_Q];
+    surgeQTail++;
+    /* a CT spike right after a relay write is switching, whatever the supply did */
+    if ((r.flags & SURGE_RAW_CT_ONLY) && !Surge_InSwitchWindow(nowMs - 10U)) {
+      if (!ctPendHas) { ctPend = r; ctPendMs = nowMs; ctPendHas = true; }
+      continue;
+    }
+
+    Surge_Process(&r, fastSeq, fastHz);
+  }
+  if (ctPendHas && nowMs - ctPendMs >= 300U) {
+    ctPendHas = false;
+    if (Pq_DipSince(ctPendMs - 1000U)) Surge_NoteCtDip();
+    else Surge_Process(&ctPend, fastSeq, fastHz);
+  }
+  uint32_t lost = surgeQLost;
+  if (lost) { taskENTER_CRITICAL(); surgeQLost -= lost; taskEXIT_CRITICAL(); Surge_NoteLost(lost); }
+}
+#endif
+
 static void finishWindow(uint32_t nextIdx)
 {
-  static TickType_t railOnSince;
-  static bool railWasOn;
   TickType_t now = xTaskGetTickCount();
   uint32_t n = win.count;
   AcqSnapshot s;
@@ -231,9 +505,14 @@ static void finishWindow(uint32_t nextIdx)
   snapTick[ACQ_AC_CHANNELS] = now;
 
   /* Same formula as the bring-up estimate: 3000 mV x (49.9k + 49.9k + 56k) / 56k / 4095. */
-  s.vbat.raw = (uint16_t)((win.vbatSum + n / 2U) / n);
-  s.vbat.value = (int32_t)(((uint64_t)win.vbatSum * 3000U * 1558U + (uint64_t)n * 4095U * 560U / 2U) /
-      ((uint64_t)n * 4095U * 560U));
+#if ACQ_FAST
+  uint32_t vbSum = vbatRead(VBAT_READS), vbN = VBAT_READS;
+#else
+  uint32_t vbSum = win.vbatSum, vbN = n;
+#endif
+  s.vbat.raw = (uint16_t)((vbSum + vbN / 2U) / vbN);
+  s.vbat.value = (int32_t)(((uint64_t)vbSum * 3000U * 1558U + (uint64_t)vbN * 4095U * 560U / 2U) /
+      ((uint64_t)vbN * 4095U * 560U));
   s.vbat.validity = (s.vbat.raw <= ADC_LOW_RAIL || s.vbat.raw >= ADC_HIGH_RAIL) ? ACQ_OUT_OF_RANGE : ACQ_VALID;
   snapTick[ACQ_AC_CHANNELS + 1U] = now;
 
@@ -274,10 +553,36 @@ static void finishWindow(uint32_t nextIdx)
   pqNext.dc_i = (float)win.ctSum / (float)n;
   pqNext.start_idx = nextIdx;
   Pq_BeginWindow(&pqNext);
+#if ACQ_FAST
+  uint32_t arr = Pq_NextArr(TIM8_ARR, TIM8_HZ / ACQ_DECIM);
+  TIM8->ARR = arr;                                       /* takes effect at the next update */
+  windowFs = (float)TIM8_HZ / (float)(arr + 1U) / (float)ACQ_DECIM;
+  {
+    /* DMA interrupt cost, logged once a minute while S1 is on the bench */
+    static uint32_t logWindows;
+    if (++logWindows >= 60U) {
+      logWindows = 0U;
+      taskENTER_CRITICAL();
+      uint32_t mx = isrCycMax, sum = isrCycSum, calls = isrCalls;
+      isrCycMax = 0U; isrCycSum = 0U; isrCalls = 0U;
+      taskEXIT_CRITICAL();
+      uint32_t avg = calls ? sum / calls : 0U;
+      /* load %% x100 = avg cycles x calls per second / core clock */
+      uint32_t loadX100 = (uint32_t)((uint64_t)sum * 100U * 100U / ((uint64_t)SystemCoreClock * 60U));
+      (void)DebugLog_Printf("ACQ: fast isr avg %lu max %lu cyc, %lu calls/min, load %lu.%02lu %%, fs %lu mHz\r\n",
+          (unsigned long)avg, (unsigned long)mx, (unsigned long)calls,
+          (unsigned long)(loadX100 / 100U), (unsigned long)(loadX100 % 100U), (unsigned long)(windowFs * 1000.0f));
+    }
+  }
+#else
   uint32_t arr = Pq_NextArr(TIM3_ARR, 84000000U);
   TIM3->ARR = arr;                                       /* takes effect at the next update */
   windowFs = 84000000.0f / (float)(arr + 1U);
+#endif
 
+#if ACQ_FAST
+  Surge_Second(surgeEnMask != 0U, surgeEnMask);
+#endif
   s.cal_version = 0U;
   taskENTER_CRITICAL();
   snap.ac_v[0] = s.ac_v[0]; snap.ac_v[1] = s.ac_v[1]; snap.ac_v[2] = s.ac_v[2]; snap.ac_v[3] = s.ac_v[3];
@@ -344,6 +649,9 @@ static void acquisitionTask(void *arg)
     uint32_t missed = pending - 1U;     /* older halves were already overwritten */
     consumed = done;
     accumulate((done - 1U) & 1U, (done - 1U) * HALF_SAMPLES, missed == 0U && !gap);   /* HT: half 0, TC: half 1 */
+#if ACQ_FAST
+    surgeService();
+#endif
     gap = false;
     bool cycleDone = (win.halves % 2U) == 0U;
     setRunning(true, false, missed, cycleDone);
@@ -352,6 +660,20 @@ static void acquisitionTask(void *arg)
 }
 
 /* ---- API ----------------------------------------------------------------- */
+
+/* Bench self-test of the whole surge path (serial SURGETEST): for 25 ms (20 DMA halves) the
+ * detector threshold is 315 V, so the next 230 V sine peak on every watched line makes one
+ * event, flagged as a test and never counted. */
+bool Acquisition_SurgeSelfTest(void)
+{
+#if ACQ_FAST
+  if (surgeEnMask == 0U) return false;
+  surgeTestHalves = 20U;
+  return true;
+#else
+  return false;
+#endif
+}
 
 bool Acquisition_Start(void)
 {
@@ -368,7 +690,7 @@ bool Acquisition_Start(void)
   task = xTaskCreateStatic(acquisitionTask, "acq", sizeof(stack) / sizeof(stack[0]), NULL,
       osPriorityNormal1, stack, &tcb);
   if (task != NULL)
-    (void)DebugLog_Printf("ACQ: dual ADC %u Hz, AMC3330 %s\r\n", SAMPLE_HZ, amcFitted ? "fitted" : "not fitted");
+    (void)DebugLog_Printf("ACQ: dual ADC %u Hz (x%u fast), AMC3330 %s\r\n", SAMPLE_HZ, ACQ_DECIM, amcFitted ? "fitted" : "not fitted");
   return task != NULL;
 }
 

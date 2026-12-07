@@ -26,5 +26,8 @@ W25Q128_Result W25Q128_Read(W25Q128_Chip chip, uint32_t address, void *data, siz
 W25Q128_Result W25Q128_ProgramPage(W25Q128_Chip chip, uint32_t address, const void *data, size_t length);
 /* Erases a complete aligned 4 KiB sector. Data is lost. */
 W25Q128_Result W25Q128_EraseSector(W25Q128_Chip chip, uint32_t address);
+/* Erases a complete aligned 64 KiB block (typ. 150 ms, max 2 s). Data is lost. */
+W25Q128_Result W25Q128_EraseBlock64(W25Q128_Chip chip, uint32_t address);
+
 
 #endif
