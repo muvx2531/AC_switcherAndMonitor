@@ -1,7 +1,7 @@
 # Firmware revisions (local only)
 
 One folder per revision, written by `python tools/make_release.py --notes "..."` after a
-build. Only this README is tracked by git: **the images contain the web password in plain
+build (full procedure: `docs/release-procedure.md`). Only this README is tracked by git: **the images contain the web password in plain
 text, so never commit, publish or send them outside the team.**
 
 | Folder | Contents |

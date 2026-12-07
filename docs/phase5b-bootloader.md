@@ -56,6 +56,8 @@ payload size, SHA-256 of the payload, reserved signature field, header CRC-32.
 
 ## Release procedure
 
+Full procedure with bench tests and field install: `docs/release-procedure.md`.
+
 1. Bump `Core/Inc/fw_version.h`, build `F407_smartswitch` (Debug or Release).
 2. `python tools/make_ssw.py` → `build/smartswitch-<ver>.ssw`.
 3. Web → Firmware → choose the file → Upload → Install and reboot (password).
