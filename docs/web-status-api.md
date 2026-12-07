@@ -118,7 +118,7 @@ or driver state; the page labels raw values and does not interpret polarity.
 | `seq`, `store`, `restored` | newest surge event seq; chip 2 partition state; counters loaded from flash at boot |
 | `last` | newest event (same object as in `/api/surge`) or `null` |
 
-`storage.layout` (2 since 0.12.2) and `storage.surge` `{state, event_seq, checkpoint_seq, write_errors}`.
+`storage.layout` (2 since 0.12.2), `storage.hourly_records` (0.12.3) and `storage.surge` `{state, event_seq, checkpoint_seq, write_errors}`.
 
 `GET /api/surge[?n=N][&before=SEQ]` (login not needed, like `/api/status`):
 `{"rtc_s", "uptime_ms", "last_seq", "events":[{seq, rtc_s, up_ms, type, origin, level, lines, negative,
@@ -148,7 +148,7 @@ during polling, power cycling, long-duration operation.
 | Page packing | `tools/make_res.py` → `Core/Src/res.c` | gzip of every file in `web/`, stored as `<name>.gz` in the CycloneCommon resource format (`resource_manager.h`). Deterministic output; `res.c` is committed |
 | HTTP server | `Core/Src/web_server.c` | CycloneTCP HTTP server, 2 connections, port 80, default document `index.html`. `GET /api/status` builds JSON (2 KB static buffer, mutex). Other `/api/*` return 501. Static files come from `res.c` via `resGetData` with gzip |
 | CycloneTCP options | end of `config/net_config.h` ("SmartSwitch project overrides") | `HTTP_SERVER_GZIP_TYPE_SUPPORT`, `HTTP_SERVER_MAX_CONNECTIONS 2`, buffer 1024, stack 700 words. Re-check after CubeMX regeneration |
-| Graphs | `pq_history.c`, `web_server.c` | `GET /api/waveform` (one cycle V/I), `GET /api/history[?n=N]` (binary 24 h minute history), Quality tab; see `docs/ac-quality.md` |
+| Graphs | `pq_history.c`, `web_server.c` | `GET /api/waveform` (one cycle V/I), `GET /api/history[?n=N]` (binary `PQH1`, RAM 24 h minute history), `GET /api/history?range=24h\|7d\|30d\|90d\|1y\|5y` (binary `PQH2` from flash; `1y`/`5y` from the hourly ring, 0.12.3), Quality tab; see `docs/ac-quality.md` and `docs/remote-link-protocol.md` 9.4 |
 | Power quality | `power_quality.c` | `acq.pq` (frequency, THD/harmonics, P/S/Q/PF, energy, supply events, contact check, `ct_reversed`), see `docs/ac-quality.md` |
 | Power / Supervisor (Phase 4) | `power.c`, `supervisor.c`, `boot.c` | `power.{mode, mode_age_s, eth_rail, amc_rail, transitions, eth_resume_fail, reason}`, `net.powered`, `sys.{reset_count, safe_mode, watchdog.lost, watchdog.hb_ms}` (see `docs/phase4-power.md`). On battery the board turns ETH off, so the page is unreachable until 24 V returns |
 | ADC owner | `Core/Src/acquisition.c` (Phase 3) | replaced `adc_raw.c`. `vbat` = 1 s mean with `state`/`age_ms`; `acq` = `{running, restarts, missed, cycles, cal, ct:{state, ma, dc_raw}, ac:[{state, v_x10}]}`, numbers are `null` unless `state` is `VALID` (see `docs/phase3-acquisition.md`) |

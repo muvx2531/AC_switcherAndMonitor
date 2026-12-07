@@ -1,6 +1,7 @@
 # SmartSwitch Remote Link: protocol ระหว่างบอร์ดกับ RPi (port 9001)
 
 > **สถานะ: protocol 1, มีใน firmware ตั้งแต่ 0.9.0 (2026-11-26)** ทดสอบกับบอร์ดจริงด้วยโปรแกรมจำลอง RPi แล้ว (หัวข้อ 13)
+> **อัปเดตล่าสุด: firmware 0.12.3 (2026-12-07)** `proto` ยังเป็น 1 เหมือนเดิม สิ่งที่เพิ่มตั้งแต่ 0.9.0 สรุปไว้ในหัวข้อ 14
 > ถ้าส่วนไหนไม่สะดวกฝั่ง RPi ให้แจ้งกลับมาได้ เราปรับได้ (เพิ่ม field ได้โดยไม่เปลี่ยน `proto`)
 
 ## 1. ภาพรวม
@@ -197,7 +198,8 @@ event ชนิดที่บอร์ดรุ่นใหม่กว่า�
 | `history` | `offset` (ค่าเริ่มต้น 0), `n` (1–120, ค่าเริ่มต้น 60) | ประวัติรายนาทีใน RAM สูงสุด 24 ชั่วโมง ดู 9.3 |
 | `fw` | — | ข้อมูล firmware และผล update ล่าสุด เหมือน `GET /api/fw/status` |
 
-> ประวัติ 91 วันใน flash ยังไม่มีใน v0.1 จะเพิ่มเป็น `what: "history_daily"` ภายหลัง
+> ประวัติระยะยาวใน flash (รายนาที ~91 วัน และรายชั่วโมง ~7.5 ปี, fw ≥ 0.12.3) ยังขอผ่าน remote link ไม่ได้
+> ตอนนี้ให้ RPi ขอจาก HTTP ของบอร์ดใน LAN ตู้: `GET http://<บอร์ด>/api/history?range=...` (ดู 9.4)
 
 ### 7.3 `ping`
 
@@ -279,6 +281,12 @@ event ชนิดที่บอร์ดรุ่นใหม่กว่า�
 | `surge.board_wear` | `OK`/`WARN`/`REPLACE_BOARD` | การสึกของ MOV บนบอร์ด (ประมาณการ ตาราง placeholder จนกว่าจะ calibrate) |
 | `surge.mov[5]` | `name`, `l3`, `l4`, `wear_ppm` | MOV แต่ละตัว (R120 = ด้านเข้า) `wear_ppm` 1,000,000 = 100 % |
 | `surge.blind`, `surge.enabled`, `surge.store` | bool, bool, string | ทุกช่อง OFF (มองไม่เห็น surge จาก mains) / ตัวตรวจทำงาน / ที่เก็บบน flash chip 2 (`READY` ปกติ) |
+| `surge.ignored`, `surge.lost`, `surge.collapsed` | count | ไม่นับเป็น surge (CT spike ตอนไฟตก ฯลฯ) / คิวเต็ม / เกิน rate limit จึงไม่ได้บันทึกแยก (นับรวมในตัวนับแล้ว) |
+| `surge.seq`, `surge.restored`, `surge.last` | number, bool, object | เลข surge event ล่าสุด / โหลดตัวนับจาก flash ตอนบูตสำเร็จ / event ล่าสุด (รูปแบบเดียวกับ `GET /api/surge`) |
+| `storage.layout` | number | รูปแบบการจัดเก็บใน flash (2 ตั้งแต่ fw 0.12.2) |
+| `storage.history_records`, `storage.hourly_records` | count | จำนวนข้อมูลรายนาที / รายชั่วโมงใน flash (รายชั่วโมงตั้งแต่ fw 0.12.3) |
+| `storage.surge` | `state`, `event_seq`, `checkpoint_seq`, `write_errors` | ที่เก็บ surge บน flash chip 2 (`write_errors` ควรเป็น 0) |
+| `storage.write_errors`, `storage.dropped` | count | เขียน flash ไม่สำเร็จ / ข้อมูลตกคิว (ควรเป็น 0 ทั้งคู่) |
 
 | `time.valid`, `time.unix` | bool, s | บอร์ดได้เวลาจาก RPi แล้วหรือยัง, เวลาปัจจุบัน |
 | `remote.*` | | สถานะ remote link ที่บอร์ดเห็น (`state`, `peer`, `connected_s`, `commands`, `rejected`, ค่าตั้ง) ไม่มี key |
@@ -302,8 +310,58 @@ event ชนิดที่บอร์ดรุ่นใหม่กว่า�
 - แต่ละแถวคือหนึ่งนาที เก่าสุดก่อน (`offset` 0 = เก่าสุด) ค่าที่ไม่มีข้อมูลเป็น `null`
 - `end_up_s` = uptime ของบอร์ด (วินาที) ตอนจบนาทีนั้น แปลงเป็นเวลาจริงได้จาก `unix_now - (up_now_s - end_up_s)`
 - ขอทีละไม่เกิน 120 แถว ไล่ `offset` จนครบ `total`
-- **ประวัตินี้อยู่ใน RAM และเริ่มนับใหม่ทุกครั้งที่บอร์ดรีสตาร์ท** (ประวัติ 91 วันใน flash จะเพิ่มภายหลัง)
+- **ประวัตินี้อยู่ใน RAM และเริ่มนับใหม่ทุกครั้งที่บอร์ดรีสตาร์ท** ประวัติใน flash ที่ไม่หายตอนรีสตาร์ทขอได้ทาง HTTP (9.4)
   แนะนำให้ RPi เก็บค่าจาก `status` เองเป็นหลัก แล้วใช้ `history` เติมช่วงที่การเชื่อมต่อหลุด
+
+### 9.4 ประวัติระยะยาวใน flash ทาง HTTP (fw ≥ 0.12.3)
+
+`GET http://<IP บอร์ด>/api/history?range=R` (port 80, ไม่ต้อง login) ตอบเป็น binary little endian (`application/octet-stream`, chunked)
+
+| `range` | ช่วงย้อนหลัง | ขนาดช่วงเฉลี่ย (bucket) | แหล่งข้อมูล |
+|---|---|---|---|
+| `24h` | 24 ชม. | 60 s | flash รายนาที |
+| `7d` | 7 วัน | 10 นาที | flash รายนาที |
+| `30d` | 30 วัน | 30 นาที | flash รายนาที |
+| `90d` | 90 วัน | 1 ชม. | flash รายนาที (เก็บได้ ~91 วัน) |
+| `1y` | 366 วัน | 12 ชม. | flash รายชั่วโมง |
+| `5y` | 5 × 366 วัน | 3 วัน | flash รายชั่วโมง (เก็บได้ ~7.5 ปี) |
+
+ค่า `range` อื่นจะได้ `24h` โครงสร้าง:
+
+| offset | ขนาด | ค่า |
+|---|---|---|
+| 0 | 4 | `"PQH2"` |
+| 4 | u8 | version = 2 |
+| 5 | u8 | จำนวน field = 9 |
+| 6 | u8 | ขนาดแต่ละแถว = 22 |
+| 7 | u8 | 0 |
+| 8 | u16 | bucket (วินาที) 16 บิตล่าง |
+| 10 | u16 | bucket 16 บิตบน (bucket = u16@8 + u16@10 × 65536; `5y` = 259200) |
+| 12 | u32 | เวลาบอร์ดตอนนี้ (RTC วินาทีนับจาก 2000-01-01) |
+
+ตามด้วยแถวละ 22 bytes เก่าสุดก่อน: u32 เวลาสิ้นสุด bucket (RTC วินาทีนับจาก 2000) แล้ว i16 × 9 ตามลำดับ
+`v_avg_x10`, `v_min_x10`, `v_max_x10` (V ×10; min/max คือต่ำสุด/สูงสุดใน bucket), `i_ma`, `p_dw` (W ×10),
+`f_off_mhz` (ความถี่ − 50 Hz หน่วย mHz), `pf_x1000`, `v_thd_x10`, `i_thd_x10` (% ×10) ค่า −32768 = ไม่มีข้อมูล bucket ที่ไม่มีข้อมูลเลยจะไม่ถูกส่ง
+
+- แปลงเป็น Unix time: `unix = rtc + 946684800` ใช้ได้เมื่อบอร์ดได้เวลาจาก RPi แล้ว (`time.valid`)
+  ข้อมูลที่บันทึกก่อนบอร์ดได้เวลาครั้งแรกจะมีเวลาเป็นปี 2000 (นาฬิกาบอร์ดใหม่เริ่มที่ 2000-01-01) ให้ข้ามแถวที่ `unix` < 2024 ไป
+- ข้อมูลรายชั่วโมงบันทึกเมื่อชั่วโมงนั้นจบ (ช้าไม่เกิน 1 นาที) และเฉพาะเมื่อนาฬิกาบอร์ดเชื่อถือได้ ชั่วโมงที่กำลังเก็บอยู่ตอนรีสตาร์ทจะหายไป
+- คำขอที่ใหญ่ที่สุด (`90d` = 2,160 แถว ≈ 47 KB) ใช้เวลาไม่กี่วินาที ไม่ควรขอถี่ เช่นขอวันละครั้งแล้วเก็บไว้ฝั่ง RPi
+
+ตัวอย่าง Python:
+
+```python
+import struct, urllib.request
+b = urllib.request.urlopen("http://192.168.0.223/api/history?range=1y", timeout=30).read()
+assert b[:4] == b"PQH2"
+bucket = struct.unpack_from("<H", b, 8)[0] | struct.unpack_from("<H", b, 10)[0] << 16
+for off in range(16, len(b), 22):
+    end_rtc, *v = struct.unpack_from("<I9h", b, off)
+    unix = end_rtc + 946684800
+    v = [None if x == -32768 else x for x in v]
+```
+
+ข้อมูล surge event แบบเต็มขอได้จาก `GET /api/surge?n=N&before=SEQ` (JSON, ดู `docs/web-status-api.md`)
 
 ## 10. ข้อผิดพลาดทั่วไป
 
@@ -369,7 +427,7 @@ send({"t": "relay", "id": "narit-000123", "action": "POWER_CYCLE", "channels": [
 
 ## 12. สิ่งที่ยังเปิดอยู่ (รอความเห็นทีม RPi)
 
-0. ประวัติ 91 วันจาก flash (`history_daily`) ยังไม่มี
+0. ประวัติระยะยาวจาก flash ผ่าน remote link ยังไม่มี (ใช้ HTTP แทนได้ ดู 9.4) ถ้าทีม RPi ต้องการให้ส่งผ่าน port 9001 ด้วย แจ้งได้
 
 1. status ทุก 1 วินาที (~6 KB) เพียงพอหรือมากเกินไป (ตั้งได้ 1–60 วินาที)
 2. ต้องการให้ RPi ตั้งค่าบนบอร์ดจากระยะไกลด้วยหรือไม่ เช่นช่วง IP, rate limit (v0.1 ตั้งได้จากหน้าเว็บเท่านั้น)
@@ -392,3 +450,21 @@ send({"t": "relay", "id": "narit-000123", "action": "POWER_CYCLE", "channels": [
 
 ยังไม่ได้ทดสอบ: `SET_OFF` / `POWER_CYCLE` ผ่าน remote (ต้องให้เจ้าของโปรเจคยืนยันว่าปลอดภัย), คำสั่งระหว่างโหมดปุ่ม (`LOCAL_CONTROL`),
 ไฟ 24 V ดับระหว่างเชื่อมต่อ, RPi จริงหลัง router ในตู้
+
+## 14. การเปลี่ยนแปลงตาม firmware (สำหรับทีม RPi)
+
+`proto` = 1 ตลอด ทุกอย่างเป็นการเพิ่ม ไม่มี field เดิมที่เปลี่ยนความหมายหรือถูกลบ โปรแกรมที่เขียนตาม 0.9.0 ยังใช้ได้
+
+| firmware | สิ่งที่เพิ่ม / เปลี่ยน |
+|---|---|
+| 0.9.0 | remote link protocol 1 (เอกสารฉบับแรก) |
+| 0.11.x | `status.surge` (ตัวตรวจ surge) ข้อมูลอยู่ใน RAM |
+| 0.12.0 | event `SURGE`, `SURGE_WEAR` (6.2); ตัวนับ surge เก็บใน flash ไม่หายและ**ไม่มีการ reset**; HTTP `GET /api/surge` |
+| 0.12.2 | `storage.layout` = 2, `storage.surge`; ครั้งแรกที่บูตบอร์ดที่มีข้อมูลรุ่นเก่า `storage.state` อาจเป็น `MIGRATING` ไม่กี่วินาที |
+| 0.12.3 | `storage.hourly_records`; ประวัติรายชั่วโมง ~7.5 ปี; HTTP `GET /api/history?range=24h\|7d\|30d\|90d\|1y\|5y` (9.4) |
+
+สิ่งที่ฝั่ง RPi ควรทำ:
+- รับ event `SURGE` / `SURGE_WEAR` แล้วส่งต่อ NARIT โดยเฉพาะ `SURGE_WEAR` ระดับ `REPLACE_BOARD` = แจ้งเปลี่ยนบอร์ด
+  (ค่าการสึกของ MOV ยังเป็นค่าประมาณจนกว่าจะ calibrate จากข้อมูลจริง ให้ดูเป็นแนวโน้ม)
+- event `type` ที่ไม่รู้จักให้เก็บหรือข้าม อย่าถือเป็น error
+- ถ้าต้องการกราฟย้อนหลังยาว ขอ `GET /api/history?range=...` ไม่บ่อย (เช่นวันละครั้ง)
