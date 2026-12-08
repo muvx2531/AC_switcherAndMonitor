@@ -128,6 +128,7 @@ proof ของบอร์ด = hex( HMAC_SHA256(key, "SSW1-BOARD:" + nonce_rpi
 | `FORMAT` | — | storage ถูก format |
 | `FIRMWARE` | `state`, `result`, `version` | ขั้นตอนและผลการ update firmware: `result` = `NONE`, `COMMITTED`, `ROLLED_BACK`, `INSTALL_FAILED`, `RESTORED`, `REPAIRED` |
 | `SURGE` | `surge_seq16`, `kind`, `origin`, `level`, `lines`, `negative`, `on`, `movs`, `cm`, `peak_v_x10` หรือ `collapsed`, `t_over_us`, `t_clip_us` | ตรวจพบ surge (fw ≥ 0.12.0) `kind` = `surge` / `switching` (จากการสั่งรีเลย์) / `cm_suspect` (สงสัย common mode) / `test` (self-test ในโรงงาน **ไม่นับ**) / `collapsed` (เกิน 20 ครั้ง/นาที/ช่อง: จำนวนที่ไม่ได้บันทึกแยกอยู่ใน `collapsed` แต่นับในตัวนับครบ) `origin` = `incoming` / `load_side` / `unknown`, `level` 1–4 (0 = CT spike หรือ collapsed), `lines`/`on` = รายการช่อง, `peak_v_x10` ≈ 4950 แปลว่าแรงดัน clip (เกินที่วัดได้) `surge_seq16` = 16 บิตล่างของเลข surge บนบอร์ด ข้อมูลเต็มขอได้จาก `GET /api/surge` ของบอร์ด |
+| `WATCHDOG` | `task`, `age_ms`, `at_up_s` | ส่งตอน boot เมื่อรอบก่อนหน้าบอร์ด reset เพราะ watchdog (fw ≥ 0.12.4): task ที่หยุดตอบ (`none` = boot ไม่เสร็จ), อายุ heartbeat ตอนนั้น, uptime ตอนนั้น ควรแจ้งทีม SmartSwitch |
 | `SURGE_WEAR` | `board_wear`, `worst_ppm`, `mov` | ระดับการสึกของ MOV ขึ้น (`WARN` 50 %, `REPLACE_BOARD` 100 %; ไม่มีการ reset) **`REPLACE_BOARD` = ต้องเปลี่ยนบอร์ด** |
 
 event ชนิดที่บอร์ดรุ่นใหม่กว่าอาจเพิ่มเข้ามาจะมี `type` ที่ไม่อยู่ในตารางนี้ ให้เก็บหรือข้ามไป อย่าถือเป็น error
@@ -461,6 +462,7 @@ send({"t": "relay", "id": "narit-000123", "action": "POWER_CYCLE", "channels": [
 | 0.11.x | `status.surge` (ตัวตรวจ surge) ข้อมูลอยู่ใน RAM |
 | 0.12.0 | event `SURGE`, `SURGE_WEAR` (6.2); ตัวนับ surge เก็บใน flash ไม่หายและ**ไม่มีการ reset**; HTTP `GET /api/surge` |
 | 0.12.2 | `storage.layout` = 2, `storage.surge`; ครั้งแรกที่บูตบอร์ดที่มีข้อมูลรุ่นเก่า `storage.state` อาจเป็น `MIGRATING` ไม่กี่วินาที |
+| 0.12.4 | แก้ bug watchdog reset ปลอม (บอร์ด reset เองทุกไม่กี่ชั่วโมงเมื่อไม่มี jumper DIS_WDT); event `WATCHDOG`; `sys.watchdog.prev_stop` |
 | 0.12.3 | `storage.hourly_records`; ประวัติรายชั่วโมง ~7.5 ปี; HTTP `GET /api/history?range=24h\|7d\|30d\|90d\|1y\|5y` (9.4) |
 
 สิ่งที่ฝั่ง RPi ควรทำ:

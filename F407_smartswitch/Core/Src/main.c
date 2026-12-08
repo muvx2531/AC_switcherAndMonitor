@@ -927,6 +927,7 @@ void StartDefaultTask(void *argument)
     if (!Storage_Start())
       (void) DebugLog_Printf("STORAGE: not started\r\n");
     Storage_LogEvent(ST_EV_BOOT, (int32_t)Boot_ResetCauseIndex(), (int32_t)Boot_ResetCount(), 0, 0);
+    Supervisor_ReportPreviousStop();
     /* Firmware update state (boot record, staging slot) on flash chip 2. */
     if (flashInit == W25Q128_OK) Fota_Init();
     /* Acquisition owns ADC1/ADC2, TIM3 and DMA2 Stream0 from here on. Not in safe mode (S6-5). */

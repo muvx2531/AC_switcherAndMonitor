@@ -36,5 +36,10 @@ const char *Supervisor_LostTask(void);
 /* Age in ms of a task heartbeat; UINT32_MAX when the task never registered. */
 uint32_t Supervisor_HeartbeatAgeMs(SupTask t);
 const char *Supervisor_TaskName(SupTask t);
+/* At boot, after Storage_Start: if the previous run stopped kicking the watchdog, log it
+ * (ST_EV_WATCHDOG + serial) and clear the record in RTC backup DR10/DR11. */
+void Supervisor_ReportPreviousStop(void);
+/* That record, for the status page: task index (-1 = none, boot timeout), age, uptime. */
+bool Supervisor_PreviousStop(int *task, uint32_t *age_ms, uint32_t *up_s);
 
 #endif

@@ -754,7 +754,7 @@ function waveChart(c, wv) {
 }
 const EV_NAMES = { 1: "Boot", 2: "Relay command", 3: "24 V lost: relays released", 4: "24 V supply", 5: "Supply mode", 6: "Power quality event",
   7: "Relay contact", 8: "CT direction", 9: "Config changed", 10: "Storage formatted", 11: "Firmware", 12: "Remote command",
-  13: "Remote link", 14: "Surge", 15: "MOV wear" };
+  13: "Remote link", 14: "Surge", 15: "MOV wear", 16: "Watchdog reset" };
 const SG_KINDS = ["surge", "switching", "common mode?", "self-test", "collapsed"], SG_ORIGINS = ["from mains", "load side", "origin unknown"];
 const RESET_NAMES = ["unknown", "low power", "WWDG", "IWDG", "software", "power on", "brown-out", "pin / watchdog"];
 const CMD_NAMES = ["SET_ON", "SET_OFF", "POWER_CYCLE", "CANCEL_CYCLE"], SRC_NAMES = ["web", "serial", "local", "system"];
@@ -775,6 +775,7 @@ function evText(e) {
       if (k === 4) return `#${e.a & 0xffff}: ${top} events not stored one by one (rate limit), ${chs(e.b & 15)}`;
       return `#${e.a & 0xffff}: ${SG_KINDS[k] || k}, ${SG_ORIGINS[(e.b >> 14) & 3] || ""}, L${(e.b >> 8) & 7}, ${chs(e.b & 15)}, ` +
         `${(top / 10).toFixed(0)} V, t_over ${e.c >>> 16} µs, t_clip ${e.c & 0xffff} µs`; }
+    case 16: return `previous run: ${["defaultTask", "control", "acq", "power", "storage"][e.a] || "no task (boot timeout)"} heartbeat ${e.b} ms old at uptime ${e.c} s`;
     case 15: return `board MOV wear ${["OK", "WARN", "REPLACE BOARD"][e.a] || e.a}, worst ${(e.b / 1e4).toFixed(1)} %`;
     default: return `a=${e.a} b=${e.b} c=${e.c}`;
   }

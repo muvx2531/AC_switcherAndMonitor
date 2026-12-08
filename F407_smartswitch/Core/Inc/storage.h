@@ -44,6 +44,8 @@ typedef enum {
   ST_EV_REMOTE_LINK,     /* a: 1 connected, 0 disconnected, b: peer IPv4 (network order) */
   ST_EV_SURGE,           /* copy of a stored surge event: see Storage_PackSurge */
   ST_EV_SURGE_WEAR,      /* a: board wear (SurgeWear), b: worst MOV wear ppm, c: MOV index */
+  ST_EV_WATCHDOG,        /* previous run let the watchdog go: a: task (-1 none), b: heartbeat age ms,
+                            c: uptime s at that moment, d: supervisor phase (0.12.4) */
 } StEventType;
 
 typedef struct {
