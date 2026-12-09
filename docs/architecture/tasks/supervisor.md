@@ -54,3 +54,13 @@ boot ครั้งถัดไปบันทึก event `ST_EV_WATCHDOG` (16
 
 บทเรียนสำหรับ soak: ต้องถอด jumper DIS_WDT และตรวจ `sys.watchdog.phase` = `run` ตลอด
 (ค้นใน serial log ด้วยคำ `stopped kicking` อย่ากรองคำว่า `heartbeat` ทิ้ง)
+
+ผลทดสอบ (บอร์ด .223, ถอด jumper DIS_WDT ทั้งสองรอบ):
+
+| firmware | ช่วงเวลา | reset |
+|---|---|---|
+| 0.12.3 | 2026-12-07 15:16 → 12-08 07:33 (~17 ชม.) | 5 ครั้ง (PIN) ห่างกัน 22 นาที – 10 ชม. |
+| 0.12.4 | 2026-12-08 09:23 → 12-09 10:14 (24.85 ชม.) | **0** phase `run` ตลอด (poll ทุก 2 s), watchdog max gap 203 ms, event log ไม่มี BOOT ใหม่, heap_min 4,952 B คงที่ |
+
+ยังไม่ได้ทดสอบ: reset จริงจาก watchdog บน 0.12.4 เพื่อดูว่า `ST_EV_WATCHDOG` / `prev_stop` ถูกบันทึก
+(serial `WDTTEST` ทำให้ reset 1 ครั้ง รีเลย์ไม่เปลี่ยน ต้องรอให้บอร์ดนิ่ง 10 นาทีก่อนเพื่อไม่ให้ใกล้ safe mode)

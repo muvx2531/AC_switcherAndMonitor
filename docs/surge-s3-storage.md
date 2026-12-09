@@ -96,3 +96,7 @@ buckets) read this ring; see `docs/ac-quality.md`. Wear: one write an hour, a fu
 It then checks `storage.layout == 2`, `storage.surge.state == READY`, and that `event_seq` is not
 lower than in the board's previous register row. The register has a new column, `event_seq`.
 `sim.py` adds the faults `migrating`, `migrate_fail` and `surge_unformatted`.
+
+**Soak again on 0.12.4** (supervisor fix), 2026-12-08 09:23 -> 12-09 10:14 (24.85 h), DIS_WDT jumper
+**removed**, ST-LINK removed at the board: no reset, `watchdog.phase` `run` in every poll, event log
+unchanged (no BOOT), storage and surge write errors 0, 0 surge events, heap_min 4,952 B flat. **PASS.**
