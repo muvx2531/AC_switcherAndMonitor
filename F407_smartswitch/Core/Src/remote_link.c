@@ -31,6 +31,7 @@
 #include "pq_history.h"
 #include "ssw_sha256.h"
 #include "storage.h"
+#include "supervisor.h"
 #include "surge.h"
 #include "web_server.h"
 #include <stdarg.h>
@@ -446,6 +447,10 @@ static void oevent(const StEvent *e)
     case ST_EV_SURGE_WEAR:
       oput("\"SURGE_WEAR\",\"board_wear\":\"%s\",\"worst_ppm\":%ld,\"mov\":\"%s\"", Surge_WearName((uint8_t)a), (long)b,
            (c >= 0 && c < (int32_t)SURGE_MOVS) ? Surge_MovNames[c] : "?");
+      break;
+    case ST_EV_WATCHDOG:
+      oput("\"WATCHDOG\",\"task\":\"%s\",\"age_ms\":%ld,\"at_up_s\":%ld",
+           (a >= 0 && a < (int32_t)SUP_TASK_COUNT) ? Supervisor_TaskName((SupTask)a) : "none", (long)b, (long)c);
       break;
 
     default: oput("\"TYPE_%u\",\"a\":%ld,\"b\":%ld,\"c\":%ld", e->type, (long)a, (long)b, (long)c); break;

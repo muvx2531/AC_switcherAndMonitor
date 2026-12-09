@@ -118,7 +118,7 @@ or driver state; the page labels raw values and does not interpret polarity.
 | `seq`, `store`, `restored` | newest surge event seq; chip 2 partition state; counters loaded from flash at boot |
 | `last` | newest event (same object as in `/api/surge`) or `null` |
 
-`storage.layout` (2 since 0.12.2), `storage.hourly_records` (0.12.3) and `storage.surge` `{state, event_seq, checkpoint_seq, write_errors}`.
+`sys.watchdog.prev_stop` `{task, age_ms, at_up_s}` (0.12.4, only after a watchdog reset: the task whose heartbeat was lost before this boot). `storage.layout` (2 since 0.12.2), `storage.hourly_records` (0.12.3) and `storage.surge` `{state, event_seq, checkpoint_seq, write_errors}`.
 
 `GET /api/surge[?n=N][&before=SEQ]` (login not needed, like `/api/status`):
 `{"rtc_s", "uptime_ms", "last_seq", "events":[{seq, rtc_s, up_ms, type, origin, level, lines, negative,

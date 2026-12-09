@@ -248,11 +248,18 @@ static void buildStatus(void)
   (void)DebugLog_GetStats(&ls);
   put("\"sys\":{\"heap_free\":%u,\"heap_min\":%u,\"heap_total\":%u,", (unsigned)xPortGetFreeHeapSize(),
       (unsigned)xPortGetMinimumEverFreeHeapSize(), (unsigned)configTOTAL_HEAP_SIZE);
-  put("\"reset_cause\":\"%s\",\"reset_count\":%lu,\"safe_mode\":%s,\"watchdog\":{\"boot_gap_ms\":%lu,\"max_gap_ms\":%lu,\"phase\":\"%s\",\"lost\":%s%s%s,\"hb_ms\":{",
+  put("\"reset_cause\":\"%s\",\"reset_count\":%lu,\"safe_mode\":%s,\"watchdog\":{\"boot_gap_ms\":%lu,\"max_gap_ms\":%lu,\"phase\":\"%s\",\"lost\":%s%s%s,",
       Boot_ResetCause(), (unsigned long)Boot_ResetCount(), Boot_SafeMode() ? "true" : "false",
       (unsigned long)Supervisor_BootGapMs(), (unsigned long)Boot_WdtMaxGapMs(), Supervisor_Phase(),
       Supervisor_LostTask() ? "\"" : "", Supervisor_LostTask() ? Supervisor_LostTask() : "null",
       Supervisor_LostTask() ? "\"" : "");
+  {
+    int pt; uint32_t pa, pu;
+    if (Supervisor_PreviousStop(&pt, &pa, &pu))
+      put("\"prev_stop\":{\"task\":\"%s\",\"age_ms\":%lu,\"at_up_s\":%lu},",
+          pt >= 0 ? Supervisor_TaskName((SupTask)pt) : "none", (unsigned long)pa, (unsigned long)pu);
+  }
+  put("\"hb_ms\":{");
   for (int t = 0; t < (int)SUP_TASK_COUNT; t++) {
     uint32_t age = Supervisor_HeartbeatAgeMs((SupTask)t);
     if (age == UINT32_MAX) put("%s\"%s\":null", t ? "," : "", Supervisor_TaskName((SupTask)t));

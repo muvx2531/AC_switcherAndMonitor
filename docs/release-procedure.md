@@ -37,7 +37,8 @@ Paths are relative to the repository root `Firmware/AC_switcherAndMonitor`.
 
 1. **Branch.** Work on a feature branch; merge to `main` only after the bench tests pass
    (owner's decision).
-2. **Version.** Bump `F407_smartswitch/Core/Inc/fw_version.h` (`FW_VERSION_MAJOR/MINOR/PATCH`) for
+2. **Version.** Bump `F407_smartswitch/Core/Inc/fw_version.h` (`FW_VERSION_MAJOR/MINOR/PATCH`; since 0.12.4 the
+   string `FW_VERSION_STR` is made from them, check `/api/status` `fw.version` after the install) for
    every image that leaves the build PC. Two different builds must never share a version: the RPi
    script checks it with `--expect`.
 3. **Web page** (only if `F407_smartswitch/web/` changed): `python tools/make_res.py`
@@ -83,8 +84,10 @@ Bigger changes (storage layout, acquisition, surge, control, network, bootloader
   by ST-LINK: fit the DIS_WDT jumper first. The relay test energizes coils: only with the
   owner's OK at that moment.
 - 24 h soak with the ST-LINK cable removed **at the board** (an ST-LINK on NRST resets the board
-  when its USB loses power). Pass: no BOOT event in the event log, `sys.reset_count` unchanged,
-  heap_min flat, write errors 0.
+  when its USB loses power) and the **DIS_WDT jumper removed** (as in the field). Pass: no BOOT
+  event in the event log (`sys.reset_count` alone is not enough: it is cleared after 10 min),
+  `sys.watchdog.phase` = `run` in every poll, no `stopped kicking` line in the serial log (do not
+  filter out lines containing "heartbeat"), heap_min flat, write errors 0.
 - Storage layout changes: test the upgrade from the previous field version, a power cut during
   migration, and remember that older firmware cannot read a newer layout (no downgrade).
 

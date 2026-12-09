@@ -34,3 +34,23 @@ heartbeat (progress counter ต่อ task), fault report จาก task ต่�
 ## การทดสอบ (gate ของ Phase 1 และ 4)
 - ถอด jumper DIS_WDT: boot ปกติ, ไม่เสียบ LAN, จำลอง task ค้าง → WDT reset จริง และหลัง reset PCA ยังคงสถานะเดิม (I1)
 - จำลอง boot loop ให้ถึงเกณฑ์ → เข้า safe mode
+
+## Bug: watchdog reset ปลอม (แก้ใน 0.12.4, 2026-12-08)
+
+อาการ: บอร์ด .223 (0.12.3, ถอด jumper DIS_WDT) reset เองด้วยสาเหตุ `PIN` 5 ครั้งใน 17 ชม. (ห่างกัน 22 นาที ถึง 10 ชม.)
+ใน soak 24 ชม. ก่อนหน้า (jumper ยังเสียบ) serial log มี `SUP: stopped kicking watchdog (heartbeat_lost: control)`
+ที่นาทีที่ 32 แต่ status ตอนนั้นและหลังจากนั้นแสดง heartbeat ของ control อายุไม่กี่ ms ตลอด: control ไม่ได้ค้างจริง
+
+สาเหตุ: loop ของ Supervisor อ่าน `now = xTaskGetTickCount()` ก่อน แล้วค่อยเทียบ `now - lastBeat[t]` ทีละ task
+Supervisor มี priority ต่ำ (BelowNormal) ถ้า tick ขึ้นระหว่างสองจังหวะนี้และ task ที่ priority สูงกว่า (control ตื่นทุก 20 ms)
+แทรกเข้ามาส่ง heartbeat `lastBeat` จะใหม่กว่า `now` ผลลบแบบ unsigned กลายเป็น ~4 พันล้าน → ถือว่า task หาย
+→ หยุดเตะ STWD100 → reset 1.12 s ต่อมา เกิดได้น้อย (ต้องให้ Supervisor ถูกเลื่อนไปชนขอบ tick พอดี) จึงเว้นหลายชั่วโมง
+และไม่เห็นตอนเสียบ jumper เพราะบอร์ดไม่ reset (แค่ phase ค้างเป็น `heartbeat_lost`)
+
+แก้: อ่าน `lastBeat[t]` ก่อนแล้วค่อยอ่าน tick (tick ไม่ถอยหลัง ผลต่างจึงไม่ติดลบ) ทั้งใน loop และ
+`Supervisor_HeartbeatAgeMs` เพิ่มบันทึกเหตุที่ปล่อย watchdog ใน BKP10R/BKP11R (ดู [bkp-rtc](../drivers/bkp-rtc.md))
+boot ครั้งถัดไปบันทึก event `ST_EV_WATCHDOG` (16: task, อายุ heartbeat, uptime) พิมพ์ทาง serial และแสดงใน
+`/api/status` → `sys.watchdog.prev_stop` จนถึง reset ครั้งต่อไป
+
+บทเรียนสำหรับ soak: ต้องถอด jumper DIS_WDT และตรวจ `sys.watchdog.phase` = `run` ตลอด
+(ค้นใน serial log ด้วยคำ `stopped kicking` อย่ากรองคำว่า `heartbeat` ทิ้ง)

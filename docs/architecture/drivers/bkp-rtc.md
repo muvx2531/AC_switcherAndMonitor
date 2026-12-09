@@ -21,7 +21,10 @@
 | BKP6R | Supervisor | เวลาเริ่มหน้าต่าง (วินาทีตั้งแต่ 2000-01-01 จาก RTC) |
 | BKP7R | Supervisor | สาเหตุ reset ล่าสุด |
 | BKP8R | Supervisor | PC ตอน HardFault ล่าสุด |
-| BKP9R–BKP19R | สำรอง | — |
+| BKP9R | สำรอง | — |
+| BKP10R | Supervisor (0.12.4) | เหตุที่ปล่อย watchdog ครั้งล่าสุด: `0xA5` ใน 8 bit บน, phase (bit 20–23), task (bit 16–19, 15 = ไม่มี), อายุ heartbeat ms (16 bit ล่าง, สูงสุด 65535) ล้างหลังบันทึกเป็น event `ST_EV_WATCHDOG` ตอน boot |
+| BKP11R | Supervisor (0.12.4) | uptime (s) ตอนปล่อย watchdog |
+| BKP12R–BKP19R | สำรอง | — |
 
 ## สถานะ
 ทำแล้วใน Phase 1: `MX_RTC_Init()` (USER CODE `Check_RTC_BKUP`) ข้ามการตั้งเวลาเมื่อ BKP0R = `0x52544331` ("RTC1")
