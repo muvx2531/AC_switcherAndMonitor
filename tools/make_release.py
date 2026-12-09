@@ -56,7 +56,8 @@ def main():
     ap.add_argument("--from-ssw", help="archive an existing .ssw instead of the current build")
     a = ap.parse_args()
 
-    ver = re.search(r'FW_VERSION_STR\s+"([^"]+)"', open(FW_H).read()).group(1)
+    fwh = open(FW_H).read()     # FW_VERSION_STR is built from these three since 0.12.4
+    ver = ".".join(re.search(r"#define\s+FW_VERSION_%s\s+(\d+)" % k, fwh).group(1) for k in ("MAJOR", "MINOR", "PATCH"))
     if a.from_ssw:
         with open(a.from_ssw, "rb") as f:
             v = int.from_bytes(f.read(28)[24:28], "little")
