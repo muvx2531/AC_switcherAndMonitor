@@ -44,6 +44,18 @@ Implemented in Phase 2: `POST /api/login`, `POST /api/logout {token}`, `POST /ap
 (`available`, `state_known`, `coil_supply`, `cycle_remaining_s[4]`, `effective[4]`,
 `glitches`, `supply_releases`, `boot_note`). Network and firmware endpoints still return 501.
 
+Since 0.13.0 the relay state is retained through power loss (decision S8-1):
+- `control.commanded[4]` (`ON`/`OFF`/`UNKNOWN`): the command each channel holds. Differs from
+  `effective` while there is no 24 V (`commanded` OFF, `effective` ON: the load goes off when
+  24 V returns).
+- `control.retained_off`: OFF mask saved in RTC BKP9R (bit 0 = CH1).
+- `control.retain_note`: how the state was found at boot (kept by the expander / restored from
+  the backup register / nothing saved: all ON).
+- `SET_OFF` is accepted without 24 V and acts when 24 V returns; only `POWER_CYCLE` gets
+  `NO_COIL_SUPPLY`. `supply_releases` now counts power-cycles ended by a 24 V loss (they end ON).
+- Event type 17 "Relay state restored" (a = OFF mask restored, b = expander pins found as inputs,
+  c = 1 if BKP9R was valid); type 3 now means "power-cycle ended by 24 V loss".
+
 | Method / path | Body | Response | Errors |
 |---|---|---|---|
 | `POST /api/relay` | `{type: SET_ON\|SET_OFF\|POWER_CYCLE\|CANCEL_CYCLE, channel_mask, duration_s, password?}` | `{request_id}` | 403 bad password, 409 `{reason: NO_COIL_SUPPLY|STATE_UNKNOWN|LOCAL_CONTROL}` (LOCAL_CONTROL: button control mode active on the board)\|STATE_UNKNOWN}`, 400 `INVALID`, 503 queue busy |

@@ -46,6 +46,8 @@ typedef enum {
   ST_EV_SURGE_WEAR,      /* a: board wear (SurgeWear), b: worst MOV wear ppm, c: MOV index */
   ST_EV_WATCHDOG,        /* previous run let the watchdog go: a: task (-1 none), b: heartbeat age ms,
                             c: uptime s at that moment, d: supervisor phase (0.12.4) */
+  ST_EV_RETAIN,          /* expander lost power, relay state from BKP9R (0.13.0): a: OFF mask restored,
+                            b: pins found as inputs, c: 1 = BKP9R valid */
 } StEventType;
 
 typedef struct {

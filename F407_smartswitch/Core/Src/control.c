@@ -34,6 +34,15 @@ extern RTC_HandleTypeDef hrtc;
 #define BKP_PENDING_MAGIC 0x50520000U
 #define BKP_PENDING_MAGIC_MASK 0xFFFF0000U
 
+/* Retained relay state (0.13.0): BKP9R = magic | (~mask & 0xF) << 4 | mask, where mask =
+ * channels whose steady command is OFF (latch HIGH; a running power-cycle counts as ON, its
+ * goal). VBAT (CR1220) keeps it when the board and the battery are both gone. The PCA9536
+ * latch stays the first copy (battery powered); this one is used only when the expander lost
+ * power and its pins came back as inputs (I4 since 0.13.0). */
+#define BKP_RETAIN_MAGIC 0x524C0000U
+#define BKP_RETAIN_MAGIC_MASK 0xFFFF0000U
+#define RETAIN_EVENT_WAIT_MS 60000U     /* give up posting the boot event if storage never starts */
+
 typedef struct { ControlRequest req; uint32_t id; } QueuedRequest;
 
 static StaticTask_t tcb;
@@ -60,6 +69,12 @@ static uint8_t restoreRetry;
 static CtrlSource lastSource[CONTROL_CHANNELS];
 static uint32_t glitches, releases;
 static const char *bootNote = "not started";
+static uint8_t retainedSaved = 0xFFU;    /* last mask written to BKP9R, 0xFF = not yet */
+static bool retainReady;                 /* boot reconcile done: BKP9R follows the latch */
+static uint8_t releaseMask;              /* power-cycles to end after a supply loss (I2C retry) */
+static uint8_t bootFresh, bootRestored;  /* expander pins that were inputs at boot / set OFF from BKP9R */
+static bool bootRetainValid, bootExpanderRead, retainEventPending;
+static const char *retainNote = "not started";
 
 /* ---- outcomes ----------------------------------------------------------- */
 
@@ -189,26 +204,54 @@ static void cyclesTick(void)
 
 static bool vinPresent(void) { return HAL_GPIO_ReadPin(Vin_Detect_GPIO_Port, Vin_Detect_Pin) == VIN_PRESENT_LEVEL; }
 
-/* I2 (c): with no coil supply every coil is already off, so writing LOW changes
- * no physical state; it prevents loads going off again when 24 V returns. */
-static void releaseAll(void)
+/* I2 (c), since 0.13.0: with no coil supply every coil is off, so a running power-cycle has
+ * reached its goal (load on): end it with latch LOW. Steady OFF commands keep their latch HIGH
+ * (the expander runs on the battery) and act again as soon as 24 V returns: retained state.
+ * Before 0.13.0 every latch was released here, so loads always came back ON. */
+static void releaseCycles(void)
 {
-  uint8_t wasHigh = stateKnown ? latch : CONTROL_ALL_CHANNELS;
-  supersedeCycles(CONTROL_ALL_CHANNELS, 0U, "SUPPLY_LOSS");
+  uint8_t m = (uint8_t)(activeMask() | restoreRetry | releaseMask);
+  if (m == 0U) { releasePending = false; return; }
+  supersedeCycles(m, 0U, "SUPPLY_LOSS");
   restoreRetry = 0U;
-  HAL_RTCEx_BKUPWrite(&hrtc, RTC_BKP_DR1, 0U);
-  Surge_NoteSwitch(CONTROL_ALL_CHANNELS);
-  if (PCA9536_WriteMasked(CONTROL_ALL_CHANNELS, 0U) == I2C_BUS_OK && readBack() && latch == 0U) {
+  if (writeLatch(m, 0U)) {
+    releaseMask = 0U;
     releasePending = false;
-    if (wasHigh) {
-      releases++;
-      (void)DebugLog_Printf("CTRL: 24 V lost, released latches %X (rule c)\r\n", wasHigh);
-      Storage_LogEvent(ST_EV_RULE_C, (int32_t)wasHigh, 0, 0, 0);   /* non-blocking, after the release */
-    }
+    releases++;
+    (void)DebugLog_Printf("CTRL: 24 V lost, power-cycle ended (latch LOW) on mask %X (rule c)\r\n", m);
+    Storage_LogEvent(ST_EV_RULE_C, (int32_t)m, 0, 0, 0);   /* non-blocking, after the write */
   } else {
-    stateKnown = false;
+    releaseMask = m;
     releasePending = true;  /* the expander still has power from the battery: retry */
   }
+}
+
+/* BKP9R follows the steady command. Only while the expander pins are outputs: an input
+ * pin means the expander lost power and the saved value is still the one to restore. */
+static void retainSync(void)
+{
+  if (!retainReady || !stateKnown || config != 0U) return;
+  uint8_t m = (uint8_t)(latch & (uint8_t)~(activeMask() | restoreRetry | releaseMask) & CONTROL_ALL_CHANNELS);
+  if (m == retainedSaved) return;
+  HAL_RTCEx_BKUPWrite(&hrtc, RTC_BKP_DR9, BKP_RETAIN_MAGIC | ((uint32_t)(~m & 0x0FU) << 4) | m);
+  retainedSaved = m;
+}
+
+uint8_t Control_BootRetainedOffMask(bool *valid)
+{
+  uint32_t v = HAL_RTCEx_BKUPRead(&hrtc, RTC_BKP_DR9);
+  uint8_t m = (uint8_t)(v & 0x0FU);
+  bootRetainValid = (v & BKP_RETAIN_MAGIC_MASK) == BKP_RETAIN_MAGIC && (v & 0xFF00U) == 0U &&
+                    ((v >> 4) & 0x0FU) == (uint32_t)(~m & 0x0FU);
+  if (valid != NULL) *valid = bootRetainValid;
+  return bootRetainValid ? m : 0U;
+}
+
+void Control_NoteBootExpander(bool read_ok, uint8_t config_before, uint8_t preload)
+{
+  bootExpanderRead = read_ok;
+  bootFresh = read_ok ? (uint8_t)(config_before & CONTROL_ALL_CHANNELS) : 0U;
+  bootRestored = (uint8_t)(bootFresh & preload);
 }
 
 static void evaluateSupply(bool edge)
@@ -216,7 +259,7 @@ static void evaluateSupply(bool edge)
   TickType_t now = xTaskGetTickCount();
   if (!vinPresent()) {
     supplyCandidate = false;
-    bool mustCheck = edge || coilSupply || releasePending || (stateKnown && latch != 0U) || activeMask();
+    bool mustCheck = edge || coilSupply || releasePending || activeMask() || restoreRetry;
     if (mustCheck) {
       bool lost = true;
       for (unsigned int i = 0; i < CONFIRM_LOSS_SAMPLES; i++) {
@@ -229,7 +272,7 @@ static void evaluateSupply(bool edge)
         bool wasPresent = coilSupply;
         if (coilSupply) (void)DebugLog_Printf("CTRL: 24 V coil supply lost\r\n");
         coilSupply = false;
-        releaseAll();                        /* rule (c) first, logging after */
+        releaseCycles();                     /* rule (c) first, logging after */
         if (wasPresent) Storage_LogEvent(ST_EV_SUPPLY, 0, 0, 0, 0);
       }
     }
@@ -268,7 +311,7 @@ static void process(const QueuedRequest *q)
   if (!stateKnown) (void)readBack();
   if (!stateKnown) { outcomeSet(q->id, OUT_REJECTED, "STATE_UNKNOWN"); return; }
   if (config & m) { outcomeSet(q->id, OUT_REJECTED, "DIRECTION"); return; }
-  if ((r->type == CTRL_SET_OFF || r->type == CTRL_POWER_CYCLE) && !coilSupply) {
+  if (r->type == CTRL_POWER_CYCLE && !coilSupply) {  /* SET_OFF is kept and acts when 24 V returns */
     outcomeSet(q->id, OUT_REJECTED, "NO_COIL_SUPPLY"); return;
   }
   bool ok = true;
@@ -333,6 +376,9 @@ static void publish(void)
     }
     s.last_source[ch] = lastSource[ch];
   }
+  s.commanded_off = stateKnown ? (uint8_t)(latch & (uint8_t)~config & CONTROL_ALL_CHANNELS) : 0U;
+  s.retained_off = retainedSaved == 0xFFU ? 0U : retainedSaved;
+  s.retain_note = retainNote;
   s.glitch_count = glitches;
   s.supply_releases = releases;
   s.boot_note = bootNote;
@@ -402,9 +448,34 @@ static void bootReconcile(void)
     bkpWritePending();
     (void)DebugLog_Printf("CTRL: pending power-cycle mask %X, resumed %X\r\n", mask, resumed);
   }
-  if (!coilSupply) releaseAll();  /* rule (c) also applies at boot */
-  (void)DebugLog_Printf("CTRL: start latch=%X config=%X known=%u coil_supply=%u (%s)\r\n",
-      latch, config, stateKnown, coilSupply, bootNote);
+  if (!bootExpanderRead) retainNote = "expander not read at boot: state unknown";
+  else if (bootFresh == 0U) retainNote = "relay state kept by the expander (battery)";
+  else if (bootRestored != 0U) retainNote = "expander lost power: OFF restored from backup register";
+  else if (bootRetainValid) retainNote = "expander lost power: backup register says all ON";
+  else retainNote = "expander lost power, no saved state: all ON";
+  if (bootExpanderRead && bootFresh != 0U) {
+    (void)DebugLog_Printf("CTRL: expander pins %X were inputs (lost power); backup register %s, OFF restored on %X\r\n",
+        bootFresh, bootRetainValid ? "valid" : "not valid", bootRestored);
+    retainEventPending = true;  /* storage starts after Control: posted from the task loop */
+  }
+  if (!coilSupply) releaseCycles();  /* rule (c) also applies at boot: power-cycles end ON */
+  retainReady = true;
+  retainSync();
+  (void)DebugLog_Printf("CTRL: start latch=%X config=%X known=%u coil_supply=%u (%s; %s)\r\n",
+      latch, config, stateKnown, coilSupply, bootNote, retainNote);
+}
+
+static void postRetainEvent(void)
+{
+  if (!retainEventPending) return;
+  StStatus st;
+  Storage_GetStatus(&st);
+  if (st.state == ST_STATE_READY || st.state == ST_STATE_MIGRATING) {
+    Storage_LogEvent(ST_EV_RETAIN, (int32_t)bootRestored, (int32_t)bootFresh, bootRetainValid ? 1 : 0, 0);
+    retainEventPending = false;
+  } else if (xTaskGetTickCount() >= pdMS_TO_TICKS(RETAIN_EVENT_WAIT_MS)) {
+    retainEventPending = false;  /* safe mode or no flash: the boot log line stays */
+  }
 }
 
 static void controlTask(void *argument)
@@ -429,6 +500,8 @@ static void controlTask(void *argument)
     cyclesTick();
     TickType_t now = xTaskGetTickCount();
     if (now - lastReadback >= pdMS_TO_TICKS(stateKnown ? READBACK_PERIOD_MS : UNKNOWN_RETRY_MS)) (void)readBack();
+    retainSync();
+    postRetainEvent();
     Supervisor_ControlHeartbeat();
     publish();
   }
@@ -462,8 +535,8 @@ CtrlSubmitResult Control_Submit(const ControlRequest *req, uint32_t *out_request
   ControlSnapshot s;
   Control_GetSnapshot(&s);
   if (!s.state_known) return CTRL_SUBMIT_REJECTED_STATE_UNKNOWN;
-  if ((req->type == CTRL_SET_OFF || req->type == CTRL_POWER_CYCLE) && !s.coil_supply)
-    return CTRL_SUBMIT_REJECTED_NO_COIL_SUPPLY;  /* S5-5 */
+  if (req->type == CTRL_POWER_CYCLE && !s.coil_supply)
+    return CTRL_SUBMIT_REJECTED_NO_COIL_SUPPLY;  /* S5-5; SET_OFF is accepted since 0.13.0 */
   taskENTER_CRITICAL();
   q.id = nextId++;
   if (nextId == 0U) nextId = 1U;

@@ -404,6 +404,12 @@ static void oevent(const StEvent *e)
       break;
     }
     case ST_EV_RULE_C: oput("\"RULE_C\",\"channels\":"); ochannels((uint32_t)a); break;
+    case ST_EV_RETAIN:
+      oput("\"RELAY_RESTORE\",\"backup_valid\":%s,\"off_channels\":", c ? "true" : "false");
+      ochannels((uint32_t)a);
+      oput(",\"lost_channels\":");
+      ochannels((uint32_t)b);
+      break;
     case ST_EV_SUPPLY: oput("\"SUPPLY\",\"present\":%s", a ? "true" : "false"); break;
     case ST_EV_POWER_MODE:
       oput("\"POWER_MODE\",\"from\":\"%s\",\"to\":\"%s\"", Power_ModeName((PowerMode)a), Power_ModeName((PowerMode)b));

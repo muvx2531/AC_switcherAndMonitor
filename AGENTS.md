@@ -7,7 +7,7 @@ sections: keep application changes in those sections or in separate files.
 The agreed target architecture (v1) is in
 [`docs/architecture/README.md`](docs/architecture/README.md): read it first, then only
 the task/driver file you will change. Its invariants I1–I5 (relay state preserved
-across reset, firmware never changes coil state on its own except the listed cases)
+across reset and, since 0.13.0, across power loss, firmware never changes coil state on its own except the listed cases)
 apply to every change. The architecture is not implemented yet; the bring-up docs
 below describe current code behavior. Follow `docs/architecture/migration-plan.md`.
 

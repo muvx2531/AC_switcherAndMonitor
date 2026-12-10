@@ -41,8 +41,8 @@ remains: preserve pins already outputs, configure input pins as outputs with
 LOW. State is **not saved across PCA9536 power loss**.
 
 Errors use `SS,ERR,CHECKSUM`, `SS,ERR,COMMAND`, `SS,ERR,I2C,<number>` (read-back
-failed) or `SS,ERR,<reason>` from Control: `NO_COIL_SUPPLY` (OFF requested without
-24 V), `STATE_UNKNOWN`, `DIRECTION`, `BUSY`, `NOT_READY`, `I2C`, `FAILED`, `UNKNOWN`.
+failed) or `SS,ERR,<reason>` from Control: `NO_COIL_SUPPLY` (power-cycle requested without
+24 V; since 0.13.0 an OFF without 24 V is accepted and acts when 24 V returns), `STATE_UNKNOWN`, `DIRECTION`, `BUSY`, `NOT_READY`, `I2C`, `FAILED`, `UNKNOWN`.
 A rejected OFF part leaves the ON part unsent. An I2C failure can leave physical state uncertain.
 Malformed framing with no usable sequence/checksum is silently discarded.
 There is no replay/duplicate suppression; GET and whole-pattern SET are

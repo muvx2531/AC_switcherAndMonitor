@@ -4,11 +4,13 @@
 #include <stdint.h>
 
 /* Control service: sole owner of the relay state and the only writer of the
- * PCA9536 after boot. See docs/architecture/tasks/control.md. Invariants:
+ * PCA9536 after boot. See docs/architecture/tasks/control.md. Invariants (0.13.0):
  * I1 read the expander first, I2 never change coil state on its own except
- * (a) user command, (b) finishing a timed command (also after reset), (c) latch
- * LOW on all channels when the 24 V coil supply is gone; I3 no write while the
- * state is unknown; I4 never restore OFF from storage after expander power-on. */
+ * (a) user command, (b) finishing a timed command (also after reset), (c) when the
+ * 24 V coil supply is gone, end running power-cycles with latch LOW (steady OFF
+ * commands keep their latch: the relay state is retained); I3 no write while the
+ * state is unknown; I4 after expander power-on (pins back to input) restore the
+ * steady OFF mask from RTC BKP9R, only if its magic and check are valid. */
 
 #define CONTROL_CHANNELS 4U
 #define CONTROL_ALL_CHANNELS 0x0FU
@@ -59,8 +61,16 @@ typedef struct {
   uint32_t supply_releases;/* times rule (c) released latches */
   const char *boot_note;   /* result of the pending_restore check at boot */
   bool local_lock;         /* button control mode active: web/serial commands refused */
+  uint8_t commanded_off;   /* latch HIGH on an output pin: OFF commanded (acts only with 24 V) */
+  uint8_t retained_off;    /* steady OFF mask saved in BKP9R (restored after expander power loss) */
+  const char *retain_note; /* how the relay state was found at boot */
 } ControlSnapshot;
 
+/* Boot, before the PCA9536 init: steady OFF mask saved in BKP9R (0 if not valid). The init
+ * preloads it into pins that are still inputs (expander lost power), I4. */
+uint8_t Control_BootRetainedOffMask(bool *valid);
+/* Boot, after the PCA9536 init: config register before the init and the preload used. */
+void Control_NoteBootExpander(bool read_ok, uint8_t config_before, uint8_t preload);
 /* Start once from task context after I2C init and the PCA9536 boot read. */
 bool Control_Start(void);
 /* Task context. On ACCEPTED, *out_request_id identifies the outcome. */

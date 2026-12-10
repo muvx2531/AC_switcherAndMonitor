@@ -205,6 +205,7 @@ static void drawRelays(unsigned line)
     char t[8];
     const char *st = !ctl.available || !ctl.state_known ? "?" :
                      ctl.cycle_remaining_s[ch] ? "CYC" :
+                     (ctl.commanded_off & (1U << ch)) && ctl.effective[ch] == EFF_ON ? "OF*" :
                      ctl.effective[ch] == EFF_ON ? "ON" : ctl.effective[ch] == EFF_OFF ? "OFF" : "?";
     (void)snprintf(t, sizeof t, "%u:%s", ch + 1U, st);
     SswOled_Text(fb, ch * 32U, line, t, false);
@@ -344,7 +345,8 @@ static void act(TickType_t now)
 {
   if (sel == SEL_EXIT) { leaveControl(now); return; }
   Control_GetSnapshot(&ctl);
-  ControlRequest r = { .type = ctl.effective[sel] == EFF_ON ? CTRL_SET_OFF : CTRL_SET_ON,
+  /* Toggle the command, not the load: with no 24 V an OFF command shows the load ON (OF*). */
+  ControlRequest r = { .type = (ctl.commanded_off & (1U << sel)) ? CTRL_SET_ON : CTRL_SET_OFF,
                        .channel_mask = (uint8_t)(1U << sel), .duration_s = 0, .source = SRC_LOCAL };
   uint32_t id = 0;
   CtrlSubmitResult res = Control_Submit(&r, &id);
@@ -413,6 +415,7 @@ static void drawRelaysSel(unsigned line, int selected)
   for (unsigned ch = 0; ch < CONTROL_CHANNELS; ch++) {
     char t[8];
     const char *st = !ctl.state_known ? "?" : ctl.cycle_remaining_s[ch] ? "CYC" :
+                     (ctl.commanded_off & (1U << ch)) && ctl.effective[ch] == EFF_ON ? "OF*" :
                      ctl.effective[ch] == EFF_ON ? "ON" : ctl.effective[ch] == EFF_OFF ? "OFF" : "?";
     (void)snprintf(t, sizeof t, "%u:%s", ch + 1U, st);
     SswOled_Text(fb, ch * 32U + 1U, line, t, (int)ch == selected);
@@ -437,11 +440,12 @@ static void drawControl(TickType_t now)
   (void)snprintf(t, sizeof t, "%2lus", (unsigned long)left);
   SswOled_Text(fb, SSW_OLED_W - 18U, 0, t, false);
   drawRelaysSel(1, sel < SEL_EXIT ? (int)sel : -1);
-  bool on = sel < SEL_EXIT && ctl.effective[sel] == EFF_ON;
+  bool on = sel < SEL_EXIT && !(ctl.commanded_off & (1U << sel));
   if (sel == SEL_EXIT) SswOled_Text(fb, 0, 2, "> EXIT control mode", true);
   else {
-    (void)snprintf(t, sizeof t, "CH%u is %s%s", sel + 1U, on ? "ON" : ctl.effective[sel] == EFF_OFF ? "OFF" : "?",
-        ctl.cycle_remaining_s[sel] ? " (cycling)" : "");
+    bool wait = !on && ctl.effective[sel] == EFF_ON;   /* OFF commanded, no 24 V yet */
+    (void)snprintf(t, sizeof t, "CH%u is %s%s", sel + 1U, !ctl.state_known ? "?" : on ? "ON" : "OFF",
+        ctl.cycle_remaining_s[sel] ? " (cycling)" : wait ? " (no 24V)" : "");
     SswOled_Text(fb, 0, 2, t, false);
   }
   const char *verb = sel == SEL_EXIT ? "exit" : on ? "OFF" : "ON";

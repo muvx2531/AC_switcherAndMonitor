@@ -21,7 +21,7 @@
 | BKP6R | Supervisor | เวลาเริ่มหน้าต่าง (วินาทีตั้งแต่ 2000-01-01 จาก RTC) |
 | BKP7R | Supervisor | สาเหตุ reset ล่าสุด |
 | BKP8R | Supervisor | PC ตอน HardFault ล่าสุด |
-| BKP9R | สำรอง | — |
+| BKP9R | Control (0.13.0) | สถานะรีเลย์ที่จำไว้: `0x524C` ใน 16 bit บน, `~mask` bit 4–7, `mask` bit 0–3 (ช่องที่คำสั่งค้างเป็น OFF) ใช้คืนค่าเมื่อ PCA9536 เสียไฟ (I4, S8-1) |
 | BKP10R | Supervisor (0.12.4) | เหตุที่ปล่อย watchdog ครั้งล่าสุด: `0xA5` ใน 8 bit บน, phase (bit 20–23), task (bit 16–19, 15 = ไม่มี), อายุ heartbeat ms (16 bit ล่าง, สูงสุด 65535) ล้างหลังบันทึกเป็น event `ST_EV_WATCHDOG` ตอน boot |
 | BKP11R | Supervisor (0.12.4) | uptime (s) ตอนปล่อย watchdog |
 | BKP12R–BKP19R | สำรอง | — |

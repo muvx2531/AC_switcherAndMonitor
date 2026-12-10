@@ -22,17 +22,17 @@ I2cBusResult PCA9536_ReadRegisters(PCA9536_Registers *regs)
   r = readAllLocked(regs);
   I2cBus_Unlock(); return r;
 }
-I2cBusResult PCA9536_InitOutputsKeepState(PCA9536_Registers *before, PCA9536_Registers *after)
+I2cBusResult PCA9536_InitOutputsKeepState(PCA9536_Registers *before, PCA9536_Registers *after, uint8_t inputPreload)
 {
   if (!before || !after) return I2C_BUS_INVALID;
   I2cBusResult r = I2cBus_Lock(); if (r != I2C_BUS_OK) return r;
   r = readAllLocked(before);
   if (r == I2C_BUS_OK) {
     uint8_t inputs = before->config & GPIO_MASK;
-    uint8_t outputs = (before->output & GPIO_MASK) & (uint8_t)~inputs;
+    uint8_t outputs = (uint8_t)(((before->output & (uint8_t)~inputs) | (inputPreload & inputs)) & GPIO_MASK);
     uint8_t verify;
     if (inputs != 0U) {
-      /* Existing outputs keep their latch; input latches are set LOW first. */
+      /* Existing outputs keep their latch; input latches get the preload first. */
       r = I2cBus_WriteRegLocked(PCA9536_ADDRESS_7BIT, REG_OUTPUT, outputs);
       if (!r) r = I2cBus_ReadRegLocked(PCA9536_ADDRESS_7BIT, REG_OUTPUT, &verify);
       if (!r && (verify & GPIO_MASK) != outputs) r = I2C_BUS_TRANSFER_ERROR;

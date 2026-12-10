@@ -118,7 +118,8 @@ proof ของบอร์ด = hex( HMAC_SHA256(key, "SSW1-BOARD:" + nonce_rpi
 | `RELAY` | `request_id`, `action`, `channels`, `outcome`, `source`, `actor` | คำสั่งรีเลย์ทำเสร็จ (`APPLIED`) หรือล้ม (`FAILED`) `source` = `REMOTE` / `WEB` / `BUTTON` / `SERIAL` / `SYSTEM` `actor` มีเฉพาะคำสั่ง REMOTE ของการเชื่อมต่อนี้ (อื่นๆ เป็น `null`) |
 | `REMOTE_CMD` | `request_id`, `actor` | บอร์ดรับคำสั่ง REMOTE (บันทึก `actor` 8 ตัวอักษรแรกไว้ใน flash) |
 | `REMOTE_LINK` | `connected`, `peer` | การเชื่อมต่อกับ RPi เริ่ม / จบ (เห็นเมื่อขอย้อนหลังด้วย `get events`) |
-| `RULE_C` | `channels` | ไฟ 24 V หายแล้วกลับมา บอร์ดคืนช่องเหล่านี้เป็น ON (ดู 8.3) |
+| `RULE_C` | `channels` | ไฟ 24 V หายระหว่าง power-cycle บอร์ดจบ cycle ของช่องเหล่านี้ที่ ON (ดู 8.3; ก่อน 0.13.0 = คืนทุกช่องที่ OFF เป็น ON) |
+| `RELAY_RESTORE` | `backup_valid`, `off_channels`, `lost_channels` | (0.13.0) ตอนบูต ชิปคุมรีเลย์เสียไฟไปแล้ว (`lost_channels`) บอร์ดคืนช่อง `off_channels` เป็น OFF จากค่าที่จำไว้ ถ้า `backup_valid` = false ทุกช่องเป็น ON |
 | `SUPPLY` | `present` | ไฟ 24 V มา (`true`) / หาย (`false`) |
 | `POWER_MODE` | `from`, `to` | `MAINS` / `BACKUP` / `LOW_POWER` |
 | `PQ` | `kind`, `duration_ms`, `extreme_v_x10` | ไฟ AC ตก (`SAG`), เกิน (`SWELL`), ดับ (`INTERRUPTION`) `extreme_v_x10` = แรงดันต่ำสุด/สูงสุด ×10 |
@@ -237,8 +238,12 @@ event ชนิดที่บอร์ดรุ่นใหม่กว่า�
 
 ### 8.3 กฎที่บอร์ดทำเอง (คำสั่งจากระยะไกลไม่สามารถเปลี่ยนได้)
 
-- **ไฟ 24 V ดับแล้วกลับมา ทุกช่องกลับเป็น ON** รวมถึงช่องที่เคยสั่ง `SET_OFF` ไว้ (event `RULE_C`)
-  ถ้าต้องการให้ช่องนั้นยัง OFF อยู่ RPi ต้องสั่ง `SET_OFF` ใหม่หลังไฟกลับ
+- **(ตั้งแต่ 0.13.0) บอร์ดจำสถานะรีเลย์ข้ามไฟดับ** ระหว่างที่ไฟ 24 V หาย ทุกโหลด ON (hardware) เมื่อไฟกลับ
+  ช่องที่เคยสั่ง `SET_OFF` ไว้กลับเป็น OFF เอง **RPi ไม่ต้องสั่งซ้ำ** จำได้แม้ถอดแบตตู้ (ถ่านนาฬิกาบนบอร์ดเก็บไว้)
+  ถ้าจำไม่ได้ (event `RELAY_RESTORE` `backup_valid` = false) ทุกช่องเป็น ON
+- power-cycle ที่กำลังทำอยู่ตอนไฟ 24 V หาย จบที่ ON (event `RULE_C`)
+- `SET_OFF` ตอนไม่มีไฟ 24 V ถูกยอมรับ (ทำงานเมื่อไฟกลับ) `POWER_CYCLE` ยังถูกปฏิเสธด้วย `NO_COIL_SUPPLY`
+- ก่อน 0.13.0: ไฟ 24 V ดับแล้วกลับมา ทุกช่องกลับเป็น ON และ `SET_OFF` ตอนไม่มี 24 V ถูกปฏิเสธ
 - **โหมดปุ่มหน้าตู้ชนะเสมอ** ระหว่างที่มีคนใช้ปุ่ม คำสั่งจากระยะไกลถูกปฏิเสธด้วย `LOCAL_CONTROL`
   และกลับมาใช้ได้เมื่อไม่มีการกดปุ่ม 10 วินาที
 - คำสั่งจากระยะไกล**ไม่ต้องใส่รหัสผ่าน** (ต่างจากหน้าเว็บ) เพราะการเชื่อมต่อผ่าน handshake แล้ว
@@ -256,6 +261,8 @@ event ชนิดที่บอร์ดรุ่นใหม่กว่า�
 |---|---|---|
 | `fw.version`, `fw.uptime_ms` | string, ms | เวอร์ชัน firmware, เวลาตั้งแต่บูต (ลดลง = บอร์ดรีสตาร์ท) |
 | `control.effective[4]` | `ON`/`OFF`/`UNKNOWN` | **สถานะไฟของโหลด CH1–CH4** |
+| `control.commanded[4]` | `ON`/`OFF`/`UNKNOWN` | (0.13.0) คำสั่งที่แต่ละช่องจำไว้ ต่างจาก `effective` เฉพาะตอนไม่มีไฟ 24 V |
+| `control.retain_note` | string | (0.13.0) ตอนบูตได้สถานะรีเลย์มาจากไหน |
 | `control.cycle_remaining_s[4]` | s | เวลาที่เหลือของ power-cycle (0 = ไม่ได้ cycle) |
 | `control.coil_supply` | bool | มีไฟ 24 V สำหรับสั่งรีเลย์ |
 | `control.local_lock` | bool | มีคนใช้โหมดปุ่มหน้าตู้อยู่ (สั่งจากระยะไกลไม่ได้) |
@@ -454,7 +461,7 @@ send({"t": "relay", "id": "narit-000123", "action": "POWER_CYCLE", "channels": [
 
 ## 14. การเปลี่ยนแปลงตาม firmware (สำหรับทีม RPi)
 
-`proto` = 1 ตลอด ทุกอย่างเป็นการเพิ่ม ไม่มี field เดิมที่เปลี่ยนความหมายหรือถูกลบ โปรแกรมที่เขียนตาม 0.9.0 ยังใช้ได้
+`proto` = 1 ตลอด field เดิมไม่ถูกลบ โปรแกรมที่เขียนตาม 0.9.0 ยังใช้ได้ **ยกเว้นพฤติกรรมไฟดับใน 0.13.0** (ดูแถว 0.13.0)
 
 | firmware | สิ่งที่เพิ่ม / เปลี่ยน |
 |---|---|
@@ -464,6 +471,7 @@ send({"t": "relay", "id": "narit-000123", "action": "POWER_CYCLE", "channels": [
 | 0.12.2 | `storage.layout` = 2, `storage.surge`; ครั้งแรกที่บูตบอร์ดที่มีข้อมูลรุ่นเก่า `storage.state` อาจเป็น `MIGRATING` ไม่กี่วินาที |
 | 0.12.4 | แก้ bug watchdog reset ปลอม (บอร์ด reset เองทุกไม่กี่ชั่วโมงเมื่อไม่มี jumper DIS_WDT); event `WATCHDOG`; `sys.watchdog.prev_stop` |
 | 0.12.3 | `storage.hourly_records`; ประวัติรายชั่วโมง ~7.5 ปี; HTTP `GET /api/history?range=24h\|7d\|30d\|90d\|1y\|5y` (9.4) |
+| 0.13.0 | **เปลี่ยนพฤติกรรม:** จำสถานะรีเลย์ข้ามไฟดับ (8.3) ไม่ต้องสั่ง `SET_OFF` ซ้ำหลังไฟกลับ; `SET_OFF` ตอนไม่มี 24 V ถูกยอมรับ; event `RULE_C` = power-cycle ถูกจบเพราะไฟ 24 V หาย; event ใหม่ `RELAY_RESTORE`; `control.commanded`, `control.retain_note` |
 
 สิ่งที่ฝั่ง RPi ควรทำ:
 - รับ event `SURGE` / `SURGE_WEAR` แล้วส่งต่อ NARIT โดยเฉพาะ `SURGE_WEAR` ระดับ `REPLACE_BOARD` = แจ้งเปลี่ยนบอร์ด

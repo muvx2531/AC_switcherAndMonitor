@@ -43,7 +43,7 @@ bool             Control_GetOutcome(uint32_t request_id, CtrlOutcome *out);
 void             Control_GetSnapshot(ControlSnapshot *out);
 ```
 - `Control_Submit` คืน `ACCEPTED`, `BUSY` (คิวเต็ม) หรือ `REJECTED` + เหตุผล:
-  `NO_COIL_SUPPLY` (SET_OFF/POWER_CYCLE ตอนไม่มี 24 V), `STATE_UNKNOWN` (I2C fault ตาม I3),
+  `NO_COIL_SUPPLY` (POWER_CYCLE ตอนไม่มี 24 V; SET_OFF ถูกยอมรับตั้งแต่ 0.13.0), `STATE_UNKNOWN` (I2C fault ตาม I3),
   `INVALID` (mask = 0, duration นอกช่วง)
 - `request_id` ออกโดย Control (นับขึ้น) การกันคำสั่งซ้ำจาก browser เป็นหน้าที่ของ Network
 - outcome: `PENDING → APPLIED | FAILED | SUPERSEDED | UNKNOWN`
@@ -81,18 +81,41 @@ void             Control_GetSnapshot(ControlSnapshot *out);
 | สภาพที่พบ | ทำอะไร |
 |---|---|
 | ไม่มี magic หรือ CRC ผิด | ไม่มี pending |
-| PCA ขาเป็น input (เพิ่งได้ไฟใหม่) | ล้าง pending, event `PENDING_DROPPED_PCA_POWERON` (I4) |
+| PCA ขาเป็น input (เพิ่งได้ไฟใหม่) | ล้าง pending (ช่องนั้นจบที่ ON: BKP9R ถือว่า power-cycle = ON) |
 | PCA เป็น output และ latch ของช่องนั้น HIGH | ทำ restore ต่อ **หลังจาก boot ไปครบ duration** (ไม่พึ่ง RTC) |
 | PCA เป็น output แต่ latch LOW แล้ว | ล้าง pending, บันทึก event |
 
-### กฎ (ค): 24 V หาย (S2-2, S4-2)
+### สถานะที่จำไว้: BKP9R (S8-1, 0.13.0)
+- BKP9R = `0x524C` (16 bit บน) | `~mask` (bit 4–7) | `mask` (bit 0–3), mask = ช่องที่คำสั่งค้างเป็น OFF
+  (latch HIGH; ช่องที่กำลัง power-cycle นับเป็น ON)
+- Control เขียนตาม latch ทุกรอบ loop (เขียนเมื่อค่าเปลี่ยน) **เฉพาะเมื่อขา PCA เป็น output** และ boot reconcile เสร็จแล้ว
+- ตอน boot (`main.c` ก่อน `Control_Start`): `Control_BootRetainedOffMask()` อ่าน BKP9R แล้ว
+  `PCA9536_InitOutputsKeepState(before, after, preload)` ใส่ค่า preload ให้**เฉพาะขาที่ยังเป็น input**
+  ขาที่เป็น output อยู่แล้วคง latch ของตัวเอง (I1)
+- ผลตอน boot อยู่ใน `control.retain_note` และถ้าขาเคยเป็น input บันทึก event `ST_EV_RETAIN` (17)
+  `a` = mask ที่คืนเป็น OFF, `b` = ขาที่เป็น input, `c` = 1 ถ้า BKP9R ถูกต้อง
+
+| `retain_note` | ความหมาย |
+|---|---|
+| `relay state kept by the expander (battery)` | PCA ยังมีไฟ ใช้ latch เดิม |
+| `expander lost power: OFF restored from backup register` | PCA ลืมค่า คืนค่าจาก BKP9R แล้ว |
+| `expander lost power: backup register says all ON` | PCA ลืมค่า BKP9R ถูกต้องและทุกช่อง ON |
+| `expander lost power, no saved state: all ON` | PCA และ BKP9R ลืมค่าทั้งคู่ (ถ่าน CR1220 หมดหรือถูกถอด) |
+| `expander not read at boot: state unknown` | อ่าน PCA ไม่ได้ (I3) |
+
+ทดสอบบนบอร์ด MAC 02:B5:94:92:7F:2F, 2026-12-10, 0.13.0: (1) ตัด 220 V แบตต่ออยู่ → CH3 OFF คงอยู่ บอร์ดไม่รีบูต;
+(2) ไม่มีแบต → บอร์ดบูตใหม่ ขา PCA เป็น input ทั้ง 4 ช่อง CH3 คืนเป็น OFF จาก BKP9R (event 17 a=4 b=15 c=1);
+(3) ไม่มีไฟทุกแหล่งและถอด CR1220 → ทุกช่อง ON (event 17 a=0 b=15 c=0); (4) ตัด 220 V ระหว่าง power-cycle 60 s
+ของ CH3 → cycle จบที่ ON (event `RULE_C` CH3) ✅ ทุกข้อ
+
+### กฎ (ค): 24 V หาย (S2-2 → S8-1, S4-2)
 ```
 EXTI3 ISR: ปิด EXTI3 ชั่วคราว → notify Control (SUPPLY_EDGE) และ Power
 Control:
   อ่าน PB3 ทุก 0.5 ms นาน T_CONFIRM_LOSS (เริ่ม 2–3 ms, ค่าจริงจาก open-items H4)
     กลับมามีไฟระหว่างนั้น → glitch_count++, ไม่ทำอะไร
-    ไม่มีไฟตลอดช่วง     → เขียน latch LOW ทุกช่อง, ล้าง pending_restore,
-                           event RELAY_RELEASED_BY_SUPPLY_LOSS (ระบุช่องที่เคย HIGH)
+    ไม่มีไฟตลอดช่วง     → (0.13.0) เขียน latch LOW เฉพาะช่องที่กำลัง power-cycle, ล้าง pending_restore,
+                           event ST_EV_RULE_C (ระบุช่องนั้น); ช่องที่สั่ง OFF ค้างไว้คง latch HIGH
   เปิด EXTI3 อีกครั้ง
 Polling สำรอง: อ่าน PB3 ทุก 20–50 ms และตอน boot ถ้าพบว่าไม่มีไฟ → เข้าขั้นตอนยืนยันเดียวกัน
 I2C เขียนไม่สำเร็จ → retry จนสำเร็จ (PCA ยังมีไฟจากแบต) สถานะเป็น UNKNOWN จนกว่าจะอ่านกลับได้

@@ -241,7 +241,7 @@ function relayState(d, ch) {
   if (!r.ok || (c && c.available && !c.state_known)) return ["UNKNOWN", "bad", "Expander read failed — state not confirmed"];
   if (r.config & bit) return ["LOAD ON", "ok", "Pin is input (expander default) — coil off"];
   if (r.output & bit) {
-    if (c && c.available && !c.coil_supply) return ["LOAD ON", "ok", "Latch HIGH but no 24 V coil supply — coil off"];
+    if (c && c.available && !c.coil_supply) return ["LOAD ON", "warn", "OFF is remembered — the load goes off when 24 V returns"];
     return ["LOAD OFF", "warn", "Latch HIGH — coil commanded on"];
   }
   return ["LOAD ON", "ok", "Latch LOW — coil off"];
@@ -329,10 +329,10 @@ function renderRelayCtl() {
     return `<div class="card"><div class="ch">CH${ch + 1}</div><div class="big">${badge(m, c)}</div>
       <p class="note">${cyc ? "Power-cycle: " + cyc + " s left" : t}</p>
       <div class="btns"><button data-a="SET_ON" data-ch="${ch}" ${can ? "" : "disabled"}>On</button>
-      <button class="danger" data-a="SET_OFF" data-ch="${ch}" ${can && coil ? "" : "disabled"}>Off</button></div>
+      <button class="danger" data-a="SET_OFF" data-ch="${ch}" ${can ? "" : "disabled"}>Off</button></div>
       <div class="btns"><button class="danger" data-a="POWER_CYCLE" data-ch="${ch}" ${can && coil ? "" : "disabled"}>Power-cycle</button>
       <input type="number" id="dur${ch}" min="1" max="600" value="10" aria-label="Duration in seconds"> s</div></div>`; }).join("") +
-    (d.control && !coil ? `<p class="note" style="grid-column:1/-1">No 24 V coil supply: OFF and power-cycle are rejected (loads are already on).</p>` : "") +
+    (d.control && !coil ? `<p class="note" style="grid-column:1/-1">No 24 V coil supply: all loads are on. An OFF command is kept and acts when 24 V returns; power-cycle is rejected.</p>` : "") +
     (lock ? `<p class="err" style="grid-column:1/-1">Someone is using the buttons on the board (control mode). Web commands are refused until they leave it (10 s after the last button press).</p>` : "");
 }
 
@@ -638,7 +638,7 @@ async function mockApi(method, path, b) {
   if (path === "/api/relay") {
     if (b.password !== undefined && !pwOk(b.password)) fail(403, "bad password");
     const st = mockStatus(), ch = Math.log2(b.channel_mask);
-    if (b.type !== "SET_ON" && !st.control.coil_supply) fail(409, "rejected", "NO_COIL_SUPPLY");
+    if (b.type === "POWER_CYCLE" && !st.control.coil_supply) fail(409, "rejected", "NO_COIL_SUPPLY");
     const id = M.nextId++; M.outcomes[id] = { state: "PENDING", at: Date.now() + 600 };
     for (const o of Object.values(M.outcomes)) if (o.ch === ch && o.state === "PENDING" && o !== M.outcomes[id]) o.state = "SUPERSEDED";
     M.outcomes[id].ch = ch;
@@ -752,9 +752,9 @@ function waveChart(c, wv) {
     g.strokeStyle = cv(col); g.lineWidth = 1.8; g.beginPath(); arr.forEach((v, k) => k ? g.lineTo(X(k), Y(v)) : g.moveTo(X(k), Y(v))); g.stroke();
   });
 }
-const EV_NAMES = { 1: "Boot", 2: "Relay command", 3: "24 V lost: relays released", 4: "24 V supply", 5: "Supply mode", 6: "Power quality event",
+const EV_NAMES = { 1: "Boot", 2: "Relay command", 3: "24 V lost: power-cycle ended", 4: "24 V supply", 5: "Supply mode", 6: "Power quality event",
   7: "Relay contact", 8: "CT direction", 9: "Config changed", 10: "Storage formatted", 11: "Firmware", 12: "Remote command",
-  13: "Remote link", 14: "Surge", 15: "MOV wear", 16: "Watchdog reset" };
+  13: "Remote link", 14: "Surge", 15: "MOV wear", 16: "Watchdog reset", 17: "Relay state restored" };
 const SG_KINDS = ["surge", "switching", "common mode?", "self-test", "collapsed"], SG_ORIGINS = ["from mains", "load side", "origin unknown"];
 const RESET_NAMES = ["unknown", "low power", "WWDG", "IWDG", "software", "power on", "brown-out", "pin / watchdog"];
 const CMD_NAMES = ["SET_ON", "SET_OFF", "POWER_CYCLE", "CANCEL_CYCLE"], SRC_NAMES = ["web", "serial", "local", "system"];
@@ -764,7 +764,8 @@ function evText(e) {
   switch (e.type) {
     case 1: return `reset: ${RESET_NAMES[e.a] || e.a}, reset count ${e.b}`;
     case 2: return `${CMD_NAMES[e.b] || e.b} ${chs(e.c & 255)} from ${SRC_NAMES[(e.c >> 8) & 255] || "?"} (#${e.a}) ${(e.c >> 16) & 1 ? "applied" : "FAILED"}`;
-    case 3: return `released ${chs(e.a)} (rule c)`;
+    case 3: return `power-cycle ended on ${chs(e.a)} (rule c)`;
+    case 17: return `relay expander lost power on ${chs(e.b)}; ${e.c ? (e.a ? "OFF restored on " + chs(e.a) : "saved state: all ON") : "no saved state: all ON"}`;
     case 4: return e.a ? "present" : "lost";
     case 5: return `${MODE_NAMES[e.a] || e.a} -> ${MODE_NAMES[e.b] || e.b}`;
     case 6: return `${PQ_NAMES[e.a] || e.a}, ${(e.b / 1000).toFixed(2)} s, ${(e.c / 10).toFixed(1)} V`;

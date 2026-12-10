@@ -902,11 +902,16 @@ void StartDefaultTask(void *argument)
   /* S6-1: first I2C activity is a bus recovery (the PCA9536 may hold SDA after a
    * reset mid-transfer), then the read-first init that keeps output state (I1). */
   if (i2cResult == I2C_BUS_OK) i2cResult = I2cBus_Recover();
-  if (i2cResult == I2C_BUS_OK) i2cResult = PCA9536_InitOutputsKeepState(&pcaBefore, &pcaAfter);
+  /* I4 (0.13.0): pins that are still inputs (expander lost power) get the steady OFF
+   * mask saved in RTC BKP9R; outputs keep their own latch. */
+  bool retainValid = false;
+  uint8_t retainOff = Control_BootRetainedOffMask(&retainValid);
+  if (i2cResult == I2C_BUS_OK) i2cResult = PCA9536_InitOutputsKeepState(&pcaBefore, &pcaAfter, retainOff);
+  Control_NoteBootExpander(i2cResult == I2C_BUS_OK, i2cResult == I2C_BUS_OK ? pcaBefore.config : 0U, retainOff);
   if (i2cResult == I2C_BUS_OK)
-    (void) DebugLog_Printf("PCA9536: boot config=%X latch=%X -> config=%X latch=%X\r\n",
+    (void) DebugLog_Printf("PCA9536: boot config=%X latch=%X -> config=%X latch=%X (BKP9R %s, OFF mask %X)\r\n",
         pcaBefore.config & 0x0fU, pcaBefore.output & 0x0fU,
-        pcaAfter.config & 0x0fU, pcaAfter.output & 0x0fU);
+        pcaAfter.config & 0x0fU, pcaAfter.output & 0x0fU, retainValid ? "valid" : "not valid", retainOff);
   else
     (void) DebugLog_Printf("PCA9536: startup failed result=%u HAL=0x%08lX; state unknown\r\n", i2cResult, (unsigned long)I2cBus_LastHalError());
   /* From here on the Control task is the only writer of the PCA9536. It starts
