@@ -165,7 +165,7 @@ during polling, power cycling, long-duration operation.
 | Power / Supervisor (Phase 4) | `power.c`, `supervisor.c`, `boot.c` | `power.{mode, mode_age_s, eth_rail, amc_rail, transitions, eth_resume_fail, reason}`, `net.powered`, `sys.{reset_count, safe_mode, watchdog.lost, watchdog.hb_ms}` (see `docs/phase4-power.md`). On battery the board turns ETH off, so the page is unreachable until 24 V returns |
 | ADC owner | `Core/Src/acquisition.c` (Phase 3) | replaced `adc_raw.c`. `vbat` = 1 s mean with `state`/`age_ms`; `acq` = `{running, restarts, missed, cycles, cal, ct:{state, ma, dc_raw}, ac:[{state, v_x10}]}`, numbers are `null` unless `state` is `VALID` (see `docs/phase3-acquisition.md`) |
 | MAC | `eth_probe.c` `macFromUid` | `02:xx:xx:xx:xx:xx`, FNV-1a 64 of the 96-bit UID. Logged at boot and shown on the page |
-| IP | `eth_probe.c` | DHCP; if no lease within 10 s, static `192.168.0.223/24` until reboot (fallback is applied from the default task, not inside the CycloneTCP callback) |
+| IP | `eth_probe.c` | DHCP; if no lease within 10 s, static `192.168.0.223/24` is added in a second address slot (from the default task, not inside the CycloneTCP callback). Since 0.13.1 the DHCP client never stops: a lease that arrives later (router booted after the board, or after a battery-mode Ethernet resume) is used and the fallback removed; before 0.13.1 the fallback stayed until reboot |
 | Heap | `FreeRTOSConfig.h` + `.ioc` | `configTOTAL_HEAP_SIZE` 32 KB → 48 KB. Static RAM (data+bss+heap) ≈ 105 KB of 128 KB |
 | TCP echo test | `tcp_echo_test.c` | kept in the tree but no longer started |
 

@@ -471,6 +471,7 @@ send({"t": "relay", "id": "narit-000123", "action": "POWER_CYCLE", "channels": [
 | 0.12.2 | `storage.layout` = 2, `storage.surge`; ครั้งแรกที่บูตบอร์ดที่มีข้อมูลรุ่นเก่า `storage.state` อาจเป็น `MIGRATING` ไม่กี่วินาที |
 | 0.12.4 | แก้ bug watchdog reset ปลอม (บอร์ด reset เองทุกไม่กี่ชั่วโมงเมื่อไม่มี jumper DIS_WDT); event `WATCHDOG`; `sys.watchdog.prev_stop` |
 | 0.12.3 | `storage.hourly_records`; ประวัติรายชั่วโมง ~7.5 ปี; HTTP `GET /api/history?range=24h\|7d\|30d\|90d\|1y\|5y` (9.4) |
+| 0.13.1 | DHCP ไม่หยุดลองอีกแล้ว: ถ้าไม่ได้ IP ใน 10 s บอร์ดใช้ 192.168.0.223 ชั่วคราวแต่ยังขอ DHCP ต่อ พอ 4G router พร้อม (บูตช้ากว่าบอร์ด หรือหลังไฟดับแล้วกลับ) บอร์ดได้ IP วงของตู้เองโดยไม่ต้องรีเซ็ต ก่อน 0.13.1 ค้างที่ .223 จนรีเซ็ต และคุยกับ Pi ไม่ได้; ไม่มี field เปลี่ยน |
 | 0.13.0 | **เปลี่ยนพฤติกรรม:** จำสถานะรีเลย์ข้ามไฟดับ (8.3) ไม่ต้องสั่ง `SET_OFF` ซ้ำหลังไฟกลับ; `SET_OFF` ตอนไม่มี 24 V ถูกยอมรับ; event `RULE_C` = power-cycle ถูกจบเพราะไฟ 24 V หาย; event ใหม่ `RELAY_RESTORE`; `control.commanded`, `control.retain_note` |
 
 สิ่งที่ฝั่ง RPi ควรทำ:

@@ -836,8 +836,7 @@ static void remoteTask(void *arg)
     if (!rc->enabled) { setState(REMOTE_DISABLED, 0); sleepUnlessChanged(2000, cfg.seq); continue; }
     if (rc->key[0] == '\0') { setState(REMOTE_NO_KEY, 0); sleepUnlessChanged(2000, cfg.seq); continue; }
     if (!networkUp()) { setState(REMOTE_NO_NETWORK, 0); osDelay(1000); continue; }
-    Ipv4Addr own = IPV4_UNSPECIFIED_ADDR;
-    (void)ipv4GetHostAddr(&netInterface[0], &own);
+    Ipv4Addr own = (Ipv4Addr)EthProbe_ActiveAddr();   /* lease, else fallback */
 
     /* candidate list: last good peer first, then the fixed IP or the range */
     static uint32_t list[256];

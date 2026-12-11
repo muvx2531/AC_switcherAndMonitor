@@ -19,6 +19,8 @@ extern ETH_DMADescTypeDef DMATxDscrTab[ETH_TX_DESC_CNT];
 #define DHCP_TIMEOUT_MS 10000U
 #define FALLBACK_IP "192.168.0.223"
 #define FALLBACK_MASK "255.255.255.0"
+#define SLOT_DHCP     0U   /* address list entry owned by the DHCP client */
+#define SLOT_FALLBACK 1U   /* static fallback lives beside it: DHCP keeps trying (0.13.0) */
 
 static bool available;
 static volatile bool powered;
@@ -67,22 +69,53 @@ static void formatMac(char out[18])
       macBytes[0], macBytes[1], macBytes[2], macBytes[3], macBytes[4], macBytes[5]);
 }
 
+/* No lease yet: add the static fallback in its own address slot. The DHCP client
+ * is NOT stopped; it keeps sending DISCOVER (back-off up to 64 s) so a board that
+ * booted before its router (a 4G router takes 30-60 s) still gets a lease later.
+ * The fallback is removed as soon as the lease is bound (dropFallback). */
 static void applyFallback(void)
 {
   Ipv4Addr ip, mask;
-  (void)dhcpClientStop(&dhcpContext);
-  dhcpRunning = false;
   if (ipv4StringToAddr(FALLBACK_IP, &ip) == NO_ERROR &&
       ipv4StringToAddr(FALLBACK_MASK, &mask) == NO_ERROR &&
-      ipv4SetHostAddr(iface, ip) == NO_ERROR &&
-      ipv4SetSubnetMask(iface, mask) == NO_ERROR) {
-    (void)ipv4SetDefaultGateway(iface, IPV4_UNSPECIFIED_ADDR);
+      ipv4SetSubnetMaskEx(iface, SLOT_FALLBACK, mask) == NO_ERROR &&
+      ipv4SetHostAddrEx(iface, SLOT_FALLBACK, ip) == NO_ERROR) {
     usingFallback = true;
-    (void)DebugLog_Printf("ETH: no DHCP lease in %u s, static fallback %s/24\r\n",
+    (void)DebugLog_Printf("ETH: no DHCP lease in %u s, static fallback %s/24 (DHCP keeps trying)\r\n",
         (unsigned)(DHCP_TIMEOUT_MS / 1000U), FALLBACK_IP);
   } else {
     (void)DebugLog_Printf("ETH: static fallback failed\r\n");
   }
+}
+
+static void dropFallback(void)
+{
+  (void)ipv4SetHostAddrEx(iface, SLOT_FALLBACK, IPV4_UNSPECIFIED_ADDR);
+  (void)ipv4SetSubnetMaskEx(iface, SLOT_FALLBACK, IPV4_UNSPECIFIED_ADDR);
+  usingFallback = false;
+  (void)DebugLog_Printf("ETH: DHCP lease bound, static fallback removed\r\n");
+}
+
+/* The address in use: the DHCP lease when there is one, else the fallback. */
+static void activeAddr(Ipv4Addr *ip, Ipv4Addr *mask, Ipv4Addr *gw)
+{
+  *ip = *mask = *gw = IPV4_UNSPECIFIED_ADDR;
+  (void)ipv4GetHostAddrEx(iface, SLOT_DHCP, ip);
+  if (*ip != IPV4_UNSPECIFIED_ADDR) {
+    (void)ipv4GetSubnetMaskEx(iface, SLOT_DHCP, mask);
+    (void)ipv4GetDefaultGatewayEx(iface, SLOT_DHCP, gw);
+  } else if (usingFallback) {
+    (void)ipv4GetHostAddrEx(iface, SLOT_FALLBACK, ip);
+    (void)ipv4GetSubnetMaskEx(iface, SLOT_FALLBACK, mask);
+  }
+}
+
+uint32_t EthProbe_ActiveAddr(void)
+{
+  Ipv4Addr ip, mask, gw;
+  if (!available) return 0U;
+  activeAddr(&ip, &mask, &gw);
+  return (uint32_t)ip;
 }
 
 bool EthProbe_Start(void)
@@ -139,6 +172,7 @@ bool EthProbe_Start(void)
   DhcpClientSettings dhcpSettings;
   dhcpClientGetDefaultSettings(&dhcpSettings);
   dhcpSettings.interface = iface;
+  dhcpSettings.ipAddrIndex = SLOT_DHCP;
   dhcpSettings.rapidCommit = FALSE;
   dhcpSettings.timeout = DHCP_TIMEOUT_MS;
   dhcpSettings.timeoutEvent = dhcpTimeoutEvent;
@@ -149,7 +183,7 @@ bool EthProbe_Start(void)
     applyFallback();
   } else {
     dhcpRunning = true;
-    (void)DebugLog_Printf("ETH: DHCP started (fallback %s after %u s)\r\n", FALLBACK_IP,
+    (void)DebugLog_Printf("ETH: DHCP started (fallback %s added after %u s, DHCP keeps trying)\r\n", FALLBACK_IP,
         (unsigned)(DHCP_TIMEOUT_MS / 1000U));
   }
   available = true;
@@ -162,10 +196,16 @@ bool EthProbe_Start(void)
 void EthProbe_Report(void)
 {
   if (!available) return;
-  /* Fallback is applied here, outside the CycloneTCP task, to avoid self-locking. */
-  if (dhcpTimedOut && dhcpRunning && dhcpClientGetState(&dhcpContext) != DHCP_STATE_BOUND) applyFallback();
-  Ipv4Addr ip = IPV4_UNSPECIFIED_ADDR;
-  (void)ipv4GetHostAddr(iface, &ip);
+  /* Fallback is added / removed here, outside the CycloneTCP task, to avoid self-locking.
+   * The timeout event fires again whenever the client restarts from INIT (lease lost). */
+  bool bound = dhcpRunning && dhcpClientGetState(&dhcpContext) == DHCP_STATE_BOUND;
+  if (dhcpTimedOut) {
+    dhcpTimedOut = false;
+    if (!bound && !usingFallback) applyFallback();
+  }
+  if (bound && usingFallback) dropFallback();
+  Ipv4Addr ip, mask, gw;
+  activeAddr(&ip, &mask, &gw);
   if (ip != lastLoggedIp) {
     char text[16];
     lastLoggedIp = ip;
@@ -258,11 +298,9 @@ bool EthProbe_Resume(void)
     return false;
   }
   powered = true;
-  if (!usingFallback) {
-    dhcpTimedOut = false;
-    if (dhcpClientStart(&dhcpContext) == NO_ERROR) dhcpRunning = true;
-  }
-  (void)DebugLog_Printf("ETH: resumed (%s)\r\n", usingFallback ? "static fallback kept" : "DHCP restarted");
+  dhcpTimedOut = false;                           /* fallback (if any) stays in its slot meanwhile */
+  if (dhcpClientStart(&dhcpContext) == NO_ERROR) dhcpRunning = true;
+  (void)DebugLog_Printf("ETH: resumed (DHCP restarted%s)\r\n", usingFallback ? ", static fallback kept" : "");
   return true;
 }
 
@@ -272,14 +310,12 @@ void EthProbe_GetInfo(EthInfo *info)
   formatMac(info->mac);
   info->phyId1 = phyId1; info->phyId2 = phyId2;
   if (!available) return;
-  Ipv4Addr ip = IPV4_UNSPECIFIED_ADDR, mask = IPV4_UNSPECIFIED_ADDR, gw = IPV4_UNSPECIFIED_ADDR;
-  (void)ipv4GetHostAddr(iface, &ip);
-  (void)ipv4GetSubnetMask(iface, &mask);
-  (void)ipv4GetDefaultGateway(iface, &gw);
+  Ipv4Addr ip, mask, gw;
+  activeAddr(&ip, &mask, &gw);
   info->available = true;
   info->powered = powered;
   info->link = powered && iface->linkState;
-  info->dhcp = !usingFallback && dhcpRunning && dhcpClientGetState(&dhcpContext) == DHCP_STATE_BOUND;
+  info->dhcp = dhcpRunning && dhcpClientGetState(&dhcpContext) == DHCP_STATE_BOUND;
   info->addressValid = ip != IPV4_UNSPECIFIED_ADDR;
   if (info->addressValid) {
     ipv4AddrToString(ip, info->ip);

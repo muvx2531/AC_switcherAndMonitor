@@ -597,7 +597,7 @@
 // <i>Set the maximum number of IPv4 addresses
 // <i>Default: 1
 // <1-10>
-#define IPV4_ADDR_LIST_SIZE 1
+#define IPV4_ADDR_LIST_SIZE 2   /* SmartSwitch: [0] DHCP, [1] static fallback (eth_probe.c) */
 
 // <o>Size of the IPv4 multicast filter
 // <i>Maximum number of entries in the IPv4 multicast filter
