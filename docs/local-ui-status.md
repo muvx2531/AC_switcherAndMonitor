@@ -23,13 +23,17 @@ Patterns repeat every 2 s (100 ms slots); the most important state wins.
 
 ## OLED pages (application, `Core/Src/local_ui.c`)
 
-Pages rotate every 4 s and refresh every 1 s: main page, one page per active alert, info page.
+Pages rotate every 4 s and refresh every 1 s: main page, one page per active alert, NET page (0.13.2), info page.
 
 - Main: status tag (inverted `OK`, `WARN`, `FAULT`, `SAFE`, `TRIAL`, `LOW`, `BOOT`) + supply
   mode + firmware version / `1:ON 2:ON 3:OFF 4:ON` (effective state, `CYC` during a power
   cycle, `?` if unknown) / voltage, current, frequency / IP (`S` = static fallback) or the LAN
   state.
 - Alert pages: inverted title, two lines of detail, relay line.
+- NET (0.13.2, layout A chosen by the owner 2026-12-12): big `NET OK` / `NO NET` / `NO PI` / `NO LAN` / `NET ?`,
+  then `PI OK INET OK SRV OK` (`--` = no RPi, `?` = not reported or older than 3 min), then the IP line.
+  INET / SRV come from the RPi (`net`, remote-link-protocol.md 7.5); the board never connects outside the LAN.
+  Stepping onto the page asks the RPi again (`net_query`).
 - Info: MAC / W, PF, THD / energy (kWh) / uptime.
 - Firmware update requested: "FIRMWARE UPDATE / Installing x.y.z / Rebooting... /
   DO NOT POWER OFF" until the reset.

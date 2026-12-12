@@ -249,7 +249,7 @@ static void buildStatus(void)
   put("\"remote\":{\"enabled\":%s,\"key_set\":%s,\"state\":\"%s\",\"peer\":\"%u.%u.%u.%u\",\"connected_s\":%lu,"
       "\"connects\":%lu,\"auth_failures\":%lu,\"sweeps\":%lu,\"commands\":%lu,\"rejected\":%lu,"
       "\"ip_first\":%u,\"ip_last\":%u,\"port\":%u,\"fixed_ip\":\"%u.%u.%u.%u\",\"interval_s\":%u,"
-      "\"min_gap_s\":%u,\"max_per_min\":%u},",
+      "\"min_gap_s\":%u,\"max_per_min\":%u,",
       rc->enabled ? "true" : "false", rc->key[0] ? "true" : "false", RemoteLink_StateName(rs.state),
       (unsigned)(rs.peer_ip & 255U), (unsigned)((rs.peer_ip >> 8) & 255U), (unsigned)((rs.peer_ip >> 16) & 255U),
       (unsigned)(rs.peer_ip >> 24), (unsigned long)rs.connected_s, (unsigned long)rs.connects,
@@ -257,6 +257,15 @@ static void buildStatus(void)
       rc->ip_first, rc->ip_last, rc->port, (unsigned)(rc->fixed_ip & 255U), (unsigned)((rc->fixed_ip >> 8) & 255U),
       (unsigned)((rc->fixed_ip >> 16) & 255U), (unsigned)(rc->fixed_ip >> 24), rc->interval_s, rc->min_gap_s,
       rc->max_per_min);
+  {
+    RemoteNet rn;                               /* 0.13.2: internet as reported by the RPi */
+    RemoteLink_GetNet(&rn);
+    if (rn.known)
+      put("\"net\":{\"internet\":%s,\"server\":%s,\"age_s\":%lu}},",
+          rn.internet < 0 ? "null" : rn.internet ? "true" : "false", rn.server < 0 ? "null" : rn.server ? "true" : "false",
+          (unsigned long)rn.age_s);
+    else put("\"net\":null},");
+  }
   if (Boot_TimeValid()) put("\"time\":{\"valid\":true,\"unix\":%lu},", (unsigned long)Boot_UnixNow());
   else put("\"time\":{\"valid\":false,\"unix\":null},");
 

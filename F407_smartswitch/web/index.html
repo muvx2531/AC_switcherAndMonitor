@@ -524,6 +524,7 @@ function renderRemote(d) {
     ["State", badge(r.state, cls)],
     ["RPi", live ? esc(r.peer + ":" + r.port) : (ipStr(r.peer) ? "last seen " + esc(r.peer) : "—")],
     ["Connected for", r.state === "CONNECTED" ? r.connected_s + " s" : "—"],
+    ["Internet (reported by the RPi)", !r.net ? "—" : `internet ${r.net.internet == null ? "?" : r.net.internet ? "OK" : "NO"} · server ${r.net.server == null ? "?" : r.net.server ? "OK" : "NO"} · ${r.net.age_s} s ago`],
     ["Shared key", r.key_set ? "set" : badge("not set", "warn")],
     ["Relay commands", `${r.commands} accepted · ${r.rejected} refused`],
     ["Connections", `${r.connects} · handshake failures ${r.auth_failures} · sweeps without RPi ${r.sweeps}`],

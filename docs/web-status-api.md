@@ -110,6 +110,7 @@ or driver state; the page labels raw values and does not interpret polarity.
 | `power.*` | GPIO levels PB3, PB9, PE13, PE11 | 0/1 or `null` if unavailable |
 | `vbat.raw`, `vbat.mv_est` | ADC2 rank 9 (IN13), estimate as in `backup-command.md` | needs one ADC owner shared by serial `BACKUP/BATV` and the web |
 | `amc_diag` | GPIO PD8/PD10/PD12/PD14, **debounced since 0.13.2** (10 ms polls: 3 lows = 0, 10 highs = 1) | `null` entries allowed |
+| `remote.net` | 0.13.2: last `net` from the RPi `{internet, server, age_s}` (`null` entries = not reported), `null` if none in this session | |
 | `amc_diag_raw`, `amc_diag_glitch`, `amc_diag_edges` | 0.13.2: pin level now; short lows (1-2 polls) that did not confirm; EXTI falling edges since boot | per channel |
 | `acq.ct.ma`, `pq.p_dw/s_dva/q_dvar` | 0.13.2: below 25 mA (CT noise floor, ~12 mA with no load) the current, P, S and Q read 0 and no energy is added | |
 | `flash[]` | JEDEC ID read once at boot via `w25q128` driver | cached, not re-read per request |

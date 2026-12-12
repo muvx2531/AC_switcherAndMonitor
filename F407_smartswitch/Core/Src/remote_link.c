@@ -68,6 +68,12 @@ static size_t outLen, rxLen;
 static bool rxOverflow;
 
 static RemoteStatus st;              /* published under a critical section */
+/* "net" from the RPi (0.13.2) */
+#define NET_QUERY_MS 60000U
+static volatile bool netKnown, netAsk;
+static volatile int8_t netInternet = -1, netServer = -1;
+static volatile TickType_t netRxTick;
+static uint32_t netQuerySeq;
 static uint32_t lastGood;            /* last peer that passed the handshake (network order) */
 
 typedef struct {
@@ -282,6 +288,16 @@ static bool jnum(const char *obj, const char *key, uint32_t *v)
   if (*p == '.' || *p == 'e' || *p == 'E') return false;
   *v = (uint32_t)x;
   return true;
+}
+
+/* true / false. -1 if missing or not a boolean. */
+static int jbool(const char *obj, const char *key)
+{
+  const char *p = jfind(obj, key);
+  if (p == NULL) return -1;
+  if (strncmp(p, "true", 4) == 0) return 1;
+  if (strncmp(p, "false", 5) == 0) return 0;
+  return -1;
 }
 
 /* Array of small unsigned integers. Returns the count, -1 if missing or malformed. */
@@ -659,6 +675,14 @@ static void handleLine(const char *msg)
   char t[16], id[33];
   if (!validObject(msg)) { ostdError(NULL, "BAD_JSON"); return; }
   if (!jstr(msg, "t", t, sizeof(t))) { ostdError(NULL, "UNKNOWN_TYPE"); return; }
+  if (strcmp(t, "error") == 0) return;             /* e.g. an RPi without net_query: never answer an error */
+  if (strcmp(t, "net") == 0) {                     /* 0.13.2: no reply, id optional */
+    int i = jbool(msg, "internet"), s = jbool(msg, "server");
+    taskENTER_CRITICAL();
+    netInternet = (int8_t)i; netServer = (int8_t)s; netRxTick = xTaskGetTickCount(); netKnown = true;
+    taskEXIT_CRITICAL();
+    return;
+  }
   bool idOk = jstr(msg, "id", id, sizeof(id)) && id[0] != '\0';
   for (const char *p = id; idOk && *p; p++) if ((unsigned char)*p < 0x20U || *p == '"' || *p == '\\') idOk = false;
   if (!idOk) { ostdError(NULL, "MISSING_ID"); return; }
@@ -772,7 +796,8 @@ static void session(uint32_t peer)
   (void)DebugLog_Printf("REMOTE: connected to %u.%u.%u.%u:%u\r\n", (unsigned)(peer & 255U), (unsigned)((peer >> 8) & 255U),
       (unsigned)((peer >> 16) & 255U), (unsigned)(peer >> 24), cfg.remote.port);
   uint32_t statusSeq = 0, lastEv = Storage_LastEventSeq();
-  TickType_t begin = xTaskGetTickCount(), lastRx = begin, nextStatus = begin, lastNet = begin;
+  TickType_t begin = xTaskGetTickCount(), lastRx = begin, nextStatus = begin, lastNet = begin, lastQuery = begin;
+  taskENTER_CRITICAL(); netKnown = false; netInternet = netServer = -1; taskEXIT_CRITICAL();
   const char *why = "send failed";
   for (;;) {
     if (!pollRx()) { why = "closed by the RPi"; break; }
@@ -791,6 +816,13 @@ static void session(uint32_t peer)
     }
     sendNewEvents(&lastEv);
     pollResults();
+    /* ask only an RPi that has sent "net" in this session (an older RPi never sees net_query) */
+    if (netKnown && (netAsk || now - lastQuery >= pdMS_TO_TICKS(NET_QUERY_MS))) {
+      netAsk = false;
+      lastQuery = now;
+      oput("{\"t\":\"net_query\",\"id\":\"b%lu\"}", (unsigned long)++netQuerySeq);
+      oend();
+    }
     if (sendErr) break;
     if (now - lastNet > pdMS_TO_TICKS(500)) {
       lastNet = now;
@@ -877,3 +909,16 @@ bool RemoteLink_Start(void)
   if (task != NULL) (void)DebugLog_Printf("REMOTE: link task started (docs/remote-link-protocol.md)\r\n");
   return task != NULL;
 }
+
+void RemoteLink_GetNet(RemoteNet *out)
+{
+  taskENTER_CRITICAL();
+  out->connected = st.state == REMOTE_CONNECTED;
+  out->known = out->connected && netKnown;
+  out->internet = netInternet; out->server = netServer;
+  TickType_t rx = netRxTick;
+  taskEXIT_CRITICAL();
+  out->age_s = out->known ? (uint32_t)((xTaskGetTickCount() - rx) / configTICK_RATE_HZ) : UINT32_MAX;
+}
+
+void RemoteLink_AskNet(void) { netAsk = true; }
