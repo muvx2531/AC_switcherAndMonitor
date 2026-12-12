@@ -791,6 +791,8 @@ bool Acquisition_Start(void)
 {
   if (task != NULL) return true;
   memset(&snap, 0, sizeof(snap));
+  memset(diagGlitch, 0, sizeof(diagGlitch));       /* .ccmbss is not zeroed at reset */
+  memset((void *)diagEdges, 0, sizeof(diagEdges));
   StConfig cfg;
   Storage_GetConfig(&cfg);
   if (cfg.amc_fitted != 0xFFU) amcFitted = cfg.amc_fitted != 0U;
