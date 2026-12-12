@@ -458,6 +458,10 @@ static void oevent(const StEvent *e)
       oput("\"WATCHDOG\",\"task\":\"%s\",\"age_ms\":%ld,\"at_up_s\":%ld",
            (a >= 0 && a < (int32_t)SUP_TASK_COUNT) ? Supervisor_TaskName((SupTask)a) : "none", (long)b, (long)c);
       break;
+    case ST_EV_SURGE_CLEAR:
+      oput("\"SURGE_CLEAR\",\"board_wear_before\":\"%s\",\"worst_ppm_before\":%ld,\"surges_before\":%ld,\"surge_seq\":%ld",
+           Surge_WearName((uint8_t)a), (long)b, (long)c, (long)e->d);
+      break;
 
     default: oput("\"TYPE_%u\",\"a\":%ld,\"b\":%ld,\"c\":%ld", e->type, (long)a, (long)b, (long)c); break;
   }

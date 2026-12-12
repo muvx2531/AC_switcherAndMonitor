@@ -23,6 +23,9 @@ void Pq_Sample(const int32_t d[ACQ_AC_CHANNELS], int32_t ct, uint32_t sampleIdx)
 void Pq_HalfDone(bool contiguous, uint32_t nowMs);
 /* True if the supply was below the sag threshold in a half-cycle at or after sinceMs (same clock as nowMs). */
 bool Pq_DipSince(uint32_t sinceMs);
+/* True if the supply was below 50 % (going away or coming back) in a half-cycle at or after sinceMs. */
+bool Pq_LowSince(uint32_t sinceMs);
+#define PQ_CT_NOISE_MA 25U   /* CT readings below this are its noise floor: reported as 0 mA (0.13.2) */
 /* n: samples in the window; fs: sample rate used (Hz); vRefRms/iRms in counts (DC removed);
  * ctValid: CT validity VALID. Fills out (keeps counters/energy/last event). */
 void Pq_EndWindow(uint32_t n, float fs, float vRefRms, float iRms, bool ctValid,

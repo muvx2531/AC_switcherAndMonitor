@@ -20,6 +20,9 @@
 #define RANK_CYCLES      ACQ_RANK_CYCLES              /* ADCCLK cycles between ranks */
 #define ZC_HYST_COUNTS   150.0f                       /* ~22 V: arm the next zero crossing */
 #define MIN_I_FOR_SHAPE  0.1f                         /* A: below this THD-I and PF are noise */
+#define CT_NOISE_A       0.025f                       /* A: below this the CT reads its noise floor
+                                                         (~12 mA with no load): I, P, S, Q = 0, no energy (0.13.2) */
+#define EDGE_LOW_V       (0.50f * ACQ_NOMINAL_V)      /* supply below this = going away / coming back */
 #define LIVE_V           50.0f                        /* a line above this has voltage */
 #define SUPPLY_V         180.0f                       /* a commanded-ON line reads supply */
 #define SAG_START        (0.90f * ACQ_NOMINAL_V)
@@ -60,6 +63,8 @@ static bool freqValid;
 static AcqPqEvent evState;
 static volatile uint32_t lastDipMs;   /* last half-cycle with the supply below the sag threshold */
 static volatile bool dipSeen;
+static volatile uint32_t lastLowMs;   /* last half-cycle with the supply below EDGE_LOW_V (surge filter) */
+static volatile bool lowSeen;
 static AcqPqEventRecord evRec;
 static uint32_t sagCount, swellCount, intrCount;
 static bool eventsActive;
@@ -195,6 +200,7 @@ void Pq_HalfDone(bool contiguous, uint32_t nowMs)
   float supply = -1.0f;
   for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++)
     if (ws.line_valid[ch] && c.available && c.effective[ch] == EFF_ON && urms[ch] > supply) supply = urms[ch];
+  if (supply >= 0.0f && supply < EDGE_LOW_V) { lastLowMs = nowMs; lowSeen = true; }
   eventsActive = supply >= 0.0f;
   if (!eventsActive) { closeEvent(true); return; }
 
@@ -321,6 +327,7 @@ void Pq_EndWindow(uint32_t n, float fs, float vRefRms, float iRms, bool ctValid,
     float pw = p * V_PER_COUNT * A_PER_COUNT;
     float sva = vRefRms * V_PER_COUNT * irmsA;
     float qv = q1 * V_PER_COUNT * A_PER_COUNT;
+    if (irmsA < CT_NOISE_A) pw = sva = qv = 0.0f;   /* CT noise floor: no phantom watts or energy */
     out->p_dw = (int32_t)lroundf(pw * 10.0f);
     out->s_dva = (int32_t)lroundf(sva * 10.0f);
     out->q_dvar = (int32_t)lroundf(qv * 10.0f);
@@ -367,4 +374,9 @@ uint32_t Pq_NextArr(uint32_t nominalArr, uint32_t timerHz)
 bool Pq_DipSince(uint32_t sinceMs)
 {
   return dipSeen && (int32_t)(lastDipMs - sinceMs) >= 0;
+}
+
+bool Pq_LowSince(uint32_t sinceMs)
+{
+  return lowSeen && (int32_t)(lastLowMs - sinceMs) >= 0;
 }

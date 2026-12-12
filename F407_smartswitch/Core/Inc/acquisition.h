@@ -110,7 +110,7 @@ typedef struct {
   AcqSignal ac_v[ACQ_AC_CHANNELS]; /* value: V rms x10 over 1 s; raw: rms of (P-N) in counts */
   AcqSignal ct;            /* value: mA rms over 1 s (uncalibrated); raw: DC mean in counts */
   AcqSignal vbat;          /* value: mV, mean over 1 s (uncalibrated); raw: mean counts */
-  uint8_t diag[ACQ_AC_CHANNELS];   /* raw DIAG_Sx levels (PD8/PD10/PD12/PD14) */
+  uint8_t diag[ACQ_AC_CHANNELS];   /* DIAG_Sx (PD8/PD10/PD12/PD14), debounced since 0.13.2: 1 = OK */
   uint8_t cal_version;     /* 0 = nominal constants, not calibrated */
   AcqPq pq;
 } AcqSnapshot;
@@ -140,5 +140,11 @@ const char *Acquisition_EventName(AcqPqEvent e);
 const char *Acquisition_ContactName(AcqPqContact c);
 /* Bench self-test of the surge detector (serial SURGETEST); false if the detector is off. */
 bool Acquisition_SurgeSelfTest(void);
+/* AMC3330 DIAG pins, debounced (0.13.2): polled every 10 ms, 3 lows in a row = fault, 10 highs in a
+ * row = OK again. Bit ch = 1: OK. */
+uint8_t Acquisition_DiagMask(void);
+/* glitch: low runs of 1-2 polls that did not confirm a fault; edges: EXTI falling edges (also
+ * catches pulses between polls). Both count since boot. */
+void Acquisition_DiagCounts(uint32_t glitch[ACQ_AC_CHANNELS], uint32_t edges[ACQ_AC_CHANNELS]);
 
 #endif

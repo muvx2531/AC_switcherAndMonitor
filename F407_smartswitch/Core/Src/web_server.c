@@ -77,11 +77,12 @@ static void putSurge(void)
   Surge_GetStatus(&g);
   put("\"surge\":{\"enabled\":%s,\"lines\":%u,\"blind\":%s,\"blind_s\":%lu,\"total\":%lu,\"switching\":%lu,"
       "\"cm_suspect\":%lu,\"ignored\":%lu,\"lost\":%lu,\"collapsed\":%lu,\"board_wear\":\"%s\",\"seq\":%lu,"
-      "\"store\":\"%s\",\"restored\":%s,",
+      "\"store\":\"%s\",\"restored\":%s,\"mains_edge\":%lu,\"meas_fault\":%lu,\"clears\":%lu,",
       g.enabled ? "true" : "false", g.en_mask, g.blind ? "true" : "false", (unsigned long)g.blind_s,
       (unsigned long)g.total_surge, (unsigned long)g.total_switching, (unsigned long)g.cm_suspect,
       (unsigned long)g.ignored, (unsigned long)g.lost, (unsigned long)g.collapsed, Surge_WearName(g.board_wear),
-      (unsigned long)g.seq, Storage_StateName((StState)g.store), g.restored ? "true" : "false");
+      (unsigned long)g.seq, Storage_StateName((StState)g.store), g.restored ? "true" : "false",
+      (unsigned long)g.mains_edge, (unsigned long)g.meas_fault, (unsigned long)g.clears);
   for (unsigned int t = 0; t < 2U; t++) {
     put("\"%s\":[", t ? "by_line_switching" : "by_line");
     for (unsigned int ch = 0; ch < SURGE_LINES; ch++) {
@@ -205,8 +206,17 @@ static void buildStatus(void)
   put("\"contact\":[\"%s\",\"%s\",\"%s\",\"%s\"]}},", Acquisition_ContactName(q->contact[0]),
       Acquisition_ContactName(q->contact[1]), Acquisition_ContactName(q->contact[2]), Acquisition_ContactName(q->contact[3]));
 
-  put("\"amc_diag\":[%u,%u,%u,%u],", pin(DIAG_S1_GPIO_Port, DIAG_S1_Pin), pin(DIAG_S2_GPIO_Port, DIAG_S2_Pin),
-      pin(DIAG_S3_GPIO_Port, DIAG_S3_Pin), pin(DIAG_S4_GPIO_Port, DIAG_S4_Pin));
+  {
+    uint8_t dm = Acquisition_DiagMask();       /* debounced (0.13.2) */
+    uint32_t gl[ACQ_AC_CHANNELS], ed[ACQ_AC_CHANNELS];
+    Acquisition_DiagCounts(gl, ed);
+    put("\"amc_diag\":[%u,%u,%u,%u],\"amc_diag_raw\":[%u,%u,%u,%u],", dm & 1U, (dm >> 1) & 1U, (dm >> 2) & 1U, (dm >> 3) & 1U,
+        pin(DIAG_S1_GPIO_Port, DIAG_S1_Pin), pin(DIAG_S2_GPIO_Port, DIAG_S2_Pin),
+        pin(DIAG_S3_GPIO_Port, DIAG_S3_Pin), pin(DIAG_S4_GPIO_Port, DIAG_S4_Pin));
+    put("\"amc_diag_glitch\":[%lu,%lu,%lu,%lu],\"amc_diag_edges\":[%lu,%lu,%lu,%lu],",
+        (unsigned long)gl[0], (unsigned long)gl[1], (unsigned long)gl[2], (unsigned long)gl[3],
+        (unsigned long)ed[0], (unsigned long)ed[1], (unsigned long)ed[2], (unsigned long)ed[3]);
+  }
   putSurge();
 
   put("\"flash\":[");

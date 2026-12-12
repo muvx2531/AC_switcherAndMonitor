@@ -35,8 +35,10 @@ const char *const Surge_MovNames[SURGE_MOVS] = { "R120", "R102", "R107", "R113",
 static SurgeStatus st;
 static SurgeEvent recent[SURGE_RECENT] __attribute__((section(".ccmbss")));   /* CPU only */
 static uint32_t recentHead, recentCount;
-static volatile uint32_t lastSwitchMs;
-static volatile bool switchSeen;
+/* last latch writes (events reach Surge_Process up to ~1 s late, so one is not enough) */
+#define SWITCH_HIST 4U
+static volatile uint32_t switchMs[SWITCH_HIST];
+static volatile uint8_t switchCount, switchHead;
 /* checkpoint scheduling and rate limit (Acquisition task only) */
 static bool ckDirty, ckMinor, ckNow;
 static uint32_t ckAgeS = CK_MIN_GAP_S;           /* seconds since the last checkpoint request */
@@ -49,29 +51,26 @@ static uint32_t nowMs(void) { return (uint32_t)(xTaskGetTickCount() * portTICK_P
 
 bool Surge_InSwitchWindow(uint32_t up_ms)
 {
-  int32_t d = (int32_t)(up_ms - lastSwitchMs);
-  return switchSeen && d >= -5 && d <= (int32_t)SWITCH_WINDOW_MS;
+  uint8_t n = switchCount;
+  for (unsigned int i = 0; i < n && i < SWITCH_HIST; i++) {
+    int32_t d = (int32_t)(up_ms - switchMs[i]);
+    if (d >= -5 && d <= (int32_t)SWITCH_WINDOW_MS) return true;
+  }
+  return false;
 }
 
 void Surge_NoteSwitch(uint8_t mask)
 
 {
   (void)mask;
-  lastSwitchMs = nowMs();
-  switchSeen = true;
+  taskENTER_CRITICAL();
+  switchMs[switchHead] = nowMs();
+  switchHead = (uint8_t)((switchHead + 1U) % SWITCH_HIST);
+  if (switchCount < SWITCH_HIST) switchCount++;
+  taskEXIT_CRITICAL();
 }
 
 static uint8_t pop4(uint8_t m) { return (uint8_t)((m & 1U) + ((m >> 1) & 1U) + ((m >> 2) & 1U) + ((m >> 3) & 1U)); }
-
-static uint8_t readDiagMask(void)
-{
-  uint8_t m = 0U;
-  if (HAL_GPIO_ReadPin(DIAG_S1_GPIO_Port, DIAG_S1_Pin) == GPIO_PIN_SET) m |= 1U;
-  if (HAL_GPIO_ReadPin(DIAG_S2_GPIO_Port, DIAG_S2_Pin) == GPIO_PIN_SET) m |= 2U;
-  if (HAL_GPIO_ReadPin(DIAG_S3_GPIO_Port, DIAG_S3_Pin) == GPIO_PIN_SET) m |= 4U;
-  if (HAL_GPIO_ReadPin(DIAG_S4_GPIO_Port, DIAG_S4_Pin) == GPIO_PIN_SET) m |= 8U;
-  return m;
-}
 
 /* Lines with the NC contact closed (latch LOW = coil off = load on). Unknown state counts
  * as all ON, which charges more MOVs (conservative). */
@@ -102,6 +101,8 @@ static bool countEvent(const SurgeEvent *e)
 {
   uint8_t m = e->mask;
   if (e->type == SURGE_T_TEST || e->type == SURGE_T_COLLAPSED) return false;
+  if (e->type == SURGE_T_MAINS_EDGE) { st.mains_edge++; return false; }
+  if (e->type == SURGE_T_MEAS_FAULT) { st.meas_fault++; return false; }
   if (e->type == SURGE_T_CM_SUSPECT) st.cm_suspect++;
   else {
     for (unsigned int ch = 0; ch < SURGE_LINES; ch++) {
@@ -157,7 +158,7 @@ static uint16_t usOf(uint32_t samples, float fastHz)
   return us > 65535.0f ? 65535U : (uint16_t)(us + 0.5f);
 }
 
-void Surge_Process(const SurgeRaw *r, uint32_t now_seq, float fast_hz)
+void Surge_Process(const SurgeRaw *r, uint32_t now_seq, float fast_hz, uint8_t hint)
 {
   if (fast_hz < 1000.0f) fast_hz = 128000.0f;
   SurgeEvent e;
@@ -199,14 +200,16 @@ void Surge_Process(const SurgeRaw *r, uint32_t now_seq, float fast_hz)
 
   /* type (5, 5.2) */
   uint8_t on = e.on_mask, off = (uint8_t)(~on & 0x0FU);
-  uint8_t diag = readDiagMask();
   if (r->flags & SURGE_RAW_CT_ONLY) e.cm_reason |= SURGE_CM_CT;
   if ((m & on) && (m & off)) e.cm_reason |= SURGE_CM_ON_OFF;
-  if ((diag & m) != m) e.cm_reason |= SURGE_CM_DIAG;
-  int32_t sinceSwitch = (int32_t)(e.up_ms - lastSwitchMs);   /* -5 ms: start-time conversion error */
-  /* Switching wins: a relay that opens or closes disturbs ON and OFF lines (and the CT) at once. */
+  if (r->flags & SURGE_RAW_DIAG) e.cm_reason |= SURGE_CM_DIAG;
+  /* Switching wins: a relay that opens or closes disturbs ON and OFF lines (and the CT) at once.
+   * Then the 0.13.2 filter (acquisition.c): a train repeating every half-cycle is a measurement
+   * fault, and an event near the supply going away or coming back is a mains edge. */
   if (r->flags & SURGE_RAW_TEST) { e.type = SURGE_T_TEST; e.cm_reason = 0U; }
-  else if (switchSeen && sinceSwitch >= -5 && sinceSwitch <= (int32_t)SWITCH_WINDOW_MS) { e.type = SURGE_T_SWITCHING; e.cm_reason = 0U; }
+  else if (Surge_InSwitchWindow(e.up_ms)) { e.type = SURGE_T_SWITCHING; e.cm_reason = 0U; }   /* -5 ms: start-time error */
+  else if (hint & SURGE_HINT_REPEAT) e.type = SURGE_T_MEAS_FAULT;
+  else if (hint & SURGE_HINT_EDGE) e.type = SURGE_T_MAINS_EDGE;
   else if (e.cm_reason) e.type = SURGE_T_CM_SUSPECT;
   else e.type = SURGE_T_SURGE;
 
@@ -314,6 +317,8 @@ void Surge_GetCounters(SurgeCounters *out)
   memcpy(out->mov_l4, st.mov_l4, sizeof(out->mov_l4));
   memcpy(out->mov_wear_ppm, st.mov_wear_ppm, sizeof(out->mov_wear_ppm));
   out->board_wear = st.board_wear;
+  out->ext_magic = SURGE_CK_EXT;
+  out->mains_edge = st.mains_edge; out->meas_fault = st.meas_fault; out->clears = st.clears;
   taskEXIT_CRITICAL();
 }
 
@@ -338,6 +343,7 @@ void Surge_Restore(void)
     memcpy(st.mov_l4, c.mov_l4, sizeof(st.mov_l4));
     memcpy(st.mov_wear_ppm, c.mov_wear_ppm, sizeof(st.mov_wear_ppm));
     st.board_wear = (uint8_t)c.board_wear;
+    if (c.ext_magic == SURGE_CK_EXT) { st.mains_edge = c.mains_edge; st.meas_fault = c.meas_fault; st.clears = c.clears; }
     st.restored = true;
   }
   uint32_t last = Storage_SurgeLastSeq(), replayed = 0U;
@@ -358,6 +364,33 @@ void Surge_Restore(void)
   (void)DebugLog_Printf("SURGE: restored seq %lu (checkpoint %lu, replayed %lu), surge %lu, switching %lu, cm %lu, wear %s\r\n",
       (unsigned long)st.seq, (unsigned long)ckSeq, (unsigned long)replayed, (unsigned long)st.total_surge,
       (unsigned long)st.total_switching, (unsigned long)st.cm_suspect, Surge_WearName(st.board_wear));
+}
+
+bool Surge_Clear(void)
+{
+  if (Storage_SurgeState() != ST_STATE_READY) return false;
+  taskENTER_CRITICAL();
+  uint32_t worst = 0U, before = st.total_surge, seq = st.seq;
+  for (unsigned int k = 0; k < SURGE_MOVS; k++) if (st.mov_wear_ppm[k] > worst) worst = st.mov_wear_ppm[k];
+  uint8_t wear = st.board_wear;
+  memset(st.surge, 0, sizeof(st.surge));
+  memset(st.switching, 0, sizeof(st.switching));
+  st.total_surge = st.total_switching = st.cm_suspect = st.ignored = st.lost = st.collapsed = 0U;
+  st.mains_edge = st.meas_fault = 0U;
+  st.blind_s = 0U;
+  memset(st.mov_l3, 0, sizeof(st.mov_l3));
+  memset(st.mov_l4, 0, sizeof(st.mov_l4));
+  memset(st.mov_wear_ppm, 0, sizeof(st.mov_wear_ppm));
+  st.board_wear = SURGE_WEAR_OK;
+  st.clears++;
+  taskEXIT_CRITICAL();
+  /* checkpoint now: its last_seq = the current seq, so the boot replay never counts the old events again */
+  Storage_SurgeCheckpoint();
+  ckNow = true;                                   /* again from Surge_Second if the queue was busy */
+  Storage_LogEvent(ST_EV_SURGE_CLEAR, (int32_t)wear, (int32_t)worst, (int32_t)before, (int32_t)seq);
+  (void)DebugLog_Printf("SURGE: counters cleared by serial CLRSURGE (was wear %s, worst %lu ppm, %lu surges, seq %lu)\r\n",
+      Surge_WearName(wear), (unsigned long)worst, (unsigned long)before, (unsigned long)seq);
+  return true;
 }
 
 void Surge_NoteLost(uint32_t n)
@@ -407,7 +440,8 @@ uint32_t Surge_GetRecent(SurgeEvent *out, uint32_t max)
 const char *Surge_TypeName(uint8_t t)
 {
   return t == SURGE_T_SWITCHING ? "switching" : t == SURGE_T_CM_SUSPECT ? "cm_suspect" : t == SURGE_T_TEST ? "test" :
-         t == SURGE_T_COLLAPSED ? "collapsed" : "surge";
+         t == SURGE_T_COLLAPSED ? "collapsed" : t == SURGE_T_MAINS_EDGE ? "mains_edge" :
+         t == SURGE_T_MEAS_FAULT ? "meas_fault" : "surge";
 
 }
 const char *Surge_OriginName(uint8_t o)

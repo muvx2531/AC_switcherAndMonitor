@@ -6,6 +6,8 @@
 #include "boot.h"
 #include "storage.h"
 #include "supervisor.h"
+#include "surge.h"
+#include "eth_probe.h"
 #include <stdlib.h>
 #include "main.h"
 #include "FreeRTOS.h"
@@ -124,6 +126,15 @@ static void handleLine(char *line)
   if (strcmp(line + 4, "CLRSAFE") == 0) {   /* clear the boot-loop counter (S6-5) */
     Boot_ClearResetCount();
     (void)snprintf(body, sizeof(body), "%s,CLRSAFE,OK", seq); response(body); return;
+  }
+  if (strncmp(line + 4, "CLRSURGE,", 9) == 0) {   /* D5 revised (0.13.2): USART6 only; argument = last 4 hex of the MAC */
+    EthInfo ni;
+    EthProbe_GetInfo(&ni);
+    const char *arg = line + 13;
+    bool macOk = strlen(ni.mac) == 17U && strlen(arg) == 4U && arg[0] == ni.mac[12] && arg[1] == ni.mac[13] &&
+                 arg[2] == ni.mac[15] && arg[3] == ni.mac[16];
+    const char *r = !macOk ? "ERR,MAC" : Surge_Clear() ? "OK" : "ERR,STORAGE";
+    (void)snprintf(body, sizeof(body), "%s,CLRSURGE,%s", seq, r); response(body); return;
   }
   if (strcmp(line + 4, "SURGETEST") == 0) { /* one self-test surge event (not counted) */
     bool ok = Acquisition_SurgeSelfTest();
