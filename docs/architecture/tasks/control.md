@@ -158,3 +158,20 @@ I2C เขียนไม่สำเร็จ → retry จนสำเร็�
 
 ## ค้างอยู่
 open-items H1, H2, H4, H5, D1, D2
+
+## Soak 0.13.1 (5 cabinets, field wiring)
+FOTA to 0.13.1 on cabinets st002–st006 on 2026-12-11 14:58–15:04, read again on 2026-12-12 15:17
+(uptime 87,277–87,638 s, 24.2–24.3 h). CH3 OFF on every cabinet since 2026-12-11 ~15:24 (owner's order),
+so the BKP9R mask held a real OFF channel during the soak.
+
+| check | result (all 5) |
+|---|---|
+| reset | none since FOTA: `reset_count` 1 (SOFTWARE = FOTA), no new BOOT event |
+| watchdog | phase `run`, `lost` null, max gap 202–205 ms, no WATCHDOG event |
+| heap_min | 4,616 B (cab 2) / 4,808 B (others), unchanged since 2026-12-11 |
+| relay | ok, err 0, glitches 0, effective ON/ON/OFF/ON, contact OK on all channels |
+| storage | READY layout 2, write errors 0, dropped 0; surge storage READY |
+| AMC3330 | DIAG high on all channels; surge total 0, board_wear OK |
+
+Notes: only cab 2 has a Pi answering on port 9001 (remote link connects, time valid); the other four
+have no valid time yet. Cabs 3–6 logged 1–2 surge `CM_SUSPECT` records (no wear). **PASS.**
