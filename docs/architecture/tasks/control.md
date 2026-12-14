@@ -175,3 +175,20 @@ so the BKP9R mask held a real OFF channel during the soak.
 
 Notes: only cab 2 has a Pi answering on port 9001 (remote link connects, time valid); the other four
 have no valid time yet. Cabs 3–6 logged 1–2 surge `CM_SUSPECT` records (no wear). **PASS.**
+
+## Soak 0.13.2 (bench board 02:56:7A:73:51:EF)
+FOTA of the f49cabe image on 2026-12-12; soak from 18:52 with all relays ON, no load, AC 230 V, DIS_WDT
+jumper removed. Read on 2026-12-13 13:20 / 17:20 and 2026-12-14 09:24 (uptime 138,810 s, 38.6 h).
+
+| check | result |
+|---|---|
+| reset | none: `reset_count` 0, reset cause POWER_ON, no new event since seq 911 |
+| watchdog | phase `run`, `lost` null, max gap 202 ms, no WATCHDOG event |
+| heap_min | 11,280 B, unchanged from the start |
+| relay | ok, err 0, glitches 0, effective ON on all channels |
+| storage | READY, write errors 0, dropped 0; surge storage READY, checkpoint 40 |
+| AMC3330 | DIAG high, glitch 0; surge total 0, mains_edge 0, meas_fault 0, board_wear OK |
+| CT | 0 mA with no load; `energy_saved_mwh` unchanged for 38 h (no phantom energy) |
+
+Notes: debug log dropped 192 lines (UART queue full, harmless), `i2c_recoveries` 1. Before the soak the owner
+cut 24 V + battery with CH1 OFF: CH1 came back OFF from BKP9R (RELAY_RESTORE). **PASS.**

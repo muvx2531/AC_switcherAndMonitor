@@ -418,11 +418,59 @@ static float rmsCounts(int64_t sum, uint64_t sumsq, uint32_t n)
   return var > 0.0f ? sqrtf(var) : 0.0f;
 }
 
-static bool readDiag(unsigned int ch)
+static GPIO_TypeDef *const diagPort[ACQ_AC_CHANNELS] = { DIAG_S1_GPIO_Port, DIAG_S2_GPIO_Port, DIAG_S3_GPIO_Port, DIAG_S4_GPIO_Port };
+static const uint16_t diagPin[ACQ_AC_CHANNELS] = { DIAG_S1_Pin, DIAG_S2_Pin, DIAG_S3_Pin, DIAG_S4_Pin };
+#define DIAG_ALL_PINS ((uint32_t)(DIAG_S1_Pin | DIAG_S2_Pin | DIAG_S3_Pin | DIAG_S4_Pin))
+
+static uint8_t readDiagRaw(void)
 {
-  static GPIO_TypeDef *const port[ACQ_AC_CHANNELS] = { DIAG_S1_GPIO_Port, DIAG_S2_GPIO_Port, DIAG_S3_GPIO_Port, DIAG_S4_GPIO_Port };
-  static const uint16_t pin[ACQ_AC_CHANNELS] = { DIAG_S1_Pin, DIAG_S2_Pin, DIAG_S3_Pin, DIAG_S4_Pin };
-  return HAL_GPIO_ReadPin(port[ch], pin[ch]) == GPIO_PIN_SET;
+  uint8_t m = 0U;
+  for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++)
+    if (HAL_GPIO_ReadPin(diagPort[ch], diagPin[ch]) == GPIO_PIN_SET) m |= (uint8_t)(1U << ch);
+  return m;
+}
+
+/* DIAG debounce (0.13.2): the pin is open drain with a pull-up, a bad joint or noise can pull it
+ * low for a moment. Task, every 10 ms half. */
+#define DIAG_FAIL_POLLS 3U
+#define DIAG_OK_POLLS   10U
+#define DIAG_EXTI_BURST 16U     /* edges in one 10 ms poll before the EXTI lines are masked until the next */
+static volatile uint8_t diagOk = 0x0FU;   /* debounced, bit = OK */
+static bool diagInit;
+static uint8_t diagRun[ACQ_AC_CHANNELS];  /* polls in a row that disagree with diagOk */
+static uint32_t diagGlitch[ACQ_AC_CHANNELS] __attribute__((section(".ccmbss")));
+static volatile uint32_t diagEdges[ACQ_AC_CHANNELS] __attribute__((section(".ccmbss")));
+static volatile uint8_t diagBurst;
+
+static void diagService(void)
+{
+  uint8_t raw = readDiagRaw(), ok = diagOk;
+  if (!diagInit) { diagInit = true; diagOk = raw; return; }
+  for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) {
+    uint8_t bit = (uint8_t)(1U << ch);
+    if ((raw & bit) == (ok & bit)) {
+      if ((ok & bit) && diagRun[ch] > 0U) diagGlitch[ch]++;   /* short low that did not confirm */
+      diagRun[ch] = 0U;
+      continue;
+    }
+    if (++diagRun[ch] >= ((ok & bit) ? DIAG_FAIL_POLLS : DIAG_OK_POLLS)) { ok ^= bit; diagRun[ch] = 0U; }
+  }
+  diagOk = ok;
+  diagBurst = 0U;
+  EXTI->IMR |= DIAG_ALL_PINS;               /* unmask after a burst */
+}
+
+static bool readDiag(unsigned int ch) { return (diagOk & (1U << ch)) != 0U; }
+
+/* EXTI falling edge on a DIAG pin (configured in MX_GPIO_Init; the other pins on these EXTI lines
+ * are not handled anywhere). Counting only; a burst masks the lines until the next poll. */
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+  for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) {
+    if (GPIO_Pin != diagPin[ch]) continue;
+    diagEdges[ch]++;
+    if (++diagBurst >= DIAG_EXTI_BURST) EXTI->IMR &= ~DIAG_ALL_PINS;
+  }
 }
 
 /* nextIdx: absolute index of the first sample of the next window. */
@@ -430,6 +478,60 @@ static TickType_t railOnSince;
 static bool railWasOn;
 
 #if ACQ_FAST
+/* 0.13.2 false-surge filter: every voltage record waits here 1 s (or until 8 are waiting) before
+ * surge.c classifies it, so the decision can look after the event too:
+ *  - mains edge: the supply was below 50 % from 1 s before the event to now (breaker, fan back-EMF)
+ *  - repeat: 8 or more events in a row on the same line at multiples of 10 ms (+-1.5 ms, up to
+ *    60 ms) = a measurement fault; multi-stroke lightning is irregular and shorter. */
+#define HOLD_N       8U
+#define HOLD_MS      1000U
+#define EDGE_WIN_MS  1000U
+#define TRAIN_MIN    8U
+static SurgeRaw hold[HOLD_N] __attribute__((section(".ccmbss")));
+static uint32_t holdHead, holdTail;
+static uint32_t trainLast[ACQ_AC_CHANNELS];
+static uint8_t trainRun[ACQ_AC_CHANNELS], trainHas;
+
+static bool periodic(uint32_t dSeq, float fastHz)
+{
+  float ms = (float)dSeq * 1000.0f / fastHz;
+  int k = (int)(ms / 10.0f + 0.5f);
+  return k >= 1 && k <= 6 && fabsf(ms - 10.0f * (float)k) <= 1.5f;
+}
+
+static unsigned int firstLine(const SurgeRaw *r)
+{
+  uint8_t m = r->mask_first ? r->mask_first : r->mask_all;
+  for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) if (m & (1U << ch)) return ch;
+  return ACQ_AC_CHANNELS;
+}
+
+static void processHeld(uint32_t seqNow, float fastHz, uint32_t nowMs)
+{
+  const SurgeRaw *r = &hold[holdTail % HOLD_N];
+  uint8_t hint = 0U;
+  unsigned int b = firstLine(r);
+  if (b < ACQ_AC_CHANNELS) {
+    uint8_t run = 1U;
+    if ((trainHas & (1U << b)) && periodic(r->start_seq - trainLast[b], fastHz)) run = trainRun[b] < 255U ? (uint8_t)(trainRun[b] + 1U) : 255U;
+    unsigned int total = run;
+    uint32_t prev = r->start_seq;
+    for (uint32_t i = holdTail + 1U; i != holdHead; i++) {           /* the ones waiting behind it */
+      const SurgeRaw *q = &hold[i % HOLD_N];
+      if (firstLine(q) != b) continue;
+      if (!periodic(q->start_seq - prev, fastHz)) break;
+      prev = q->start_seq;
+      total++;
+    }
+    trainLast[b] = r->start_seq; trainRun[b] = run; trainHas |= (uint8_t)(1U << b);
+    if (total >= TRAIN_MIN) hint |= SURGE_HINT_REPEAT;
+  }
+  uint32_t ageMs = (uint32_t)((float)(seqNow - r->start_seq) * 1000.0f / fastHz);
+  if (Pq_LowSince(nowMs - ageMs - EDGE_WIN_MS)) hint |= SURGE_HINT_EDGE;
+  Surge_Process(r, seqNow, fastHz, hint);
+  holdTail++;
+}
+
 /* Task side of the surge detector, once per 10 ms half: which lines to watch (AMC fitted,
  * rail on and settled, DIAG high: design 3.1) and hand the interrupt's records to surge.c. */
 static void surgeService(void)
@@ -458,12 +560,20 @@ static void surgeService(void)
       continue;
     }
 
-    Surge_Process(&r, fastSeq, fastHz);
+    /* DIAG of the event lines now (the AMC may flag an overload right after a real surge) */
+    uint8_t m = r.mask_first ? r.mask_first : r.mask_all;
+    if ((readDiagRaw() & m) != m) r.flags |= SURGE_RAW_DIAG;
+    if (holdHead - holdTail >= HOLD_N) processHeld(fastSeq, fastHz, nowMs);   /* full: oldest goes early */
+    hold[holdHead % HOLD_N] = r;
+    holdHead++;
   }
+  while (holdHead != holdTail &&
+         (float)(fastSeq - hold[holdTail % HOLD_N].start_seq) * 1000.0f / fastHz >= (float)HOLD_MS)
+    processHeld(fastSeq, fastHz, nowMs);
   if (ctPendHas && nowMs - ctPendMs >= 300U) {
     ctPendHas = false;
     if (Pq_DipSince(ctPendMs - 1000U)) Surge_NoteCtDip();
-    else Surge_Process(&ctPend, fastSeq, fastHz);
+    else Surge_Process(&ctPend, fastSeq, fastHz, 0U);
   }
   uint32_t lost = surgeQLost;
   if (lost) { taskENTER_CRITICAL(); surgeQLost -= lost; taskEXIT_CRITICAL(); Surge_NoteLost(lost); }
@@ -501,6 +611,7 @@ static void finishWindow(uint32_t nextIdx)
   float ctRms = rmsCounts((int64_t)win.ctSum, win.ctSumsq, n);
   s.ct.raw = (uint16_t)((win.ctSum + n / 2U) / n);
   s.ct.value = (int32_t)(ctRms * CT_MA_PER_COUNT + 0.5f);
+  if (s.ct.value < (int32_t)PQ_CT_NOISE_MA) s.ct.value = 0;   /* noise floor (~12 mA), 0.13.2 */
   s.ct.validity = win.ctRail ? ACQ_OUT_OF_RANGE : ACQ_VALID;
   snapTick[ACQ_AC_CHANNELS] = now;
 
@@ -649,6 +760,7 @@ static void acquisitionTask(void *arg)
     uint32_t missed = pending - 1U;     /* older halves were already overwritten */
     consumed = done;
     accumulate((done - 1U) & 1U, (done - 1U) * HALF_SAMPLES, missed == 0U && !gap);   /* HT: half 0, TC: half 1 */
+    diagService();
 #if ACQ_FAST
     surgeService();
 #endif
@@ -679,6 +791,8 @@ bool Acquisition_Start(void)
 {
   if (task != NULL) return true;
   memset(&snap, 0, sizeof(snap));
+  memset(diagGlitch, 0, sizeof(diagGlitch));       /* .ccmbss is not zeroed at reset */
+  memset((void *)diagEdges, 0, sizeof(diagEdges));
   StConfig cfg;
   Storage_GetConfig(&cfg);
   if (cfg.amc_fitted != 0xFFU) amcFitted = cfg.amc_fitted != 0U;
@@ -716,6 +830,15 @@ void Acquisition_GetSnapshot(AcqSnapshot *out)
 }
 
 bool Acquisition_AmcFitted(void) { return amcFitted; }
+
+uint8_t Acquisition_DiagMask(void) { return diagOk; }
+
+void Acquisition_DiagCounts(uint32_t glitch[ACQ_AC_CHANNELS], uint32_t edges[ACQ_AC_CHANNELS])
+{
+  taskENTER_CRITICAL();
+  for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) { glitch[ch] = diagGlitch[ch]; edges[ch] = diagEdges[ch]; }
+  taskEXIT_CRITICAL();
+}
 uint64_t Acquisition_EnergyUwh(void)
 {
   taskENTER_CRITICAL();

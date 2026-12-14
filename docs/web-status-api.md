@@ -109,7 +109,10 @@ or driver state; the page labels raw values and does not interpret polarity.
 | `relay.output/input/config` | `PCA9536_ReadRegisters` (read-only, through the I2C bus mutex) | numbers; bit n = CH(n+1). `config` bit 1 = pin is input. `ok=false` + `err` (I2cBusResult) when the read fails; page shows UNKNOWN |
 | `power.*` | GPIO levels PB3, PB9, PE13, PE11 | 0/1 or `null` if unavailable |
 | `vbat.raw`, `vbat.mv_est` | ADC2 rank 9 (IN13), estimate as in `backup-command.md` | needs one ADC owner shared by serial `BACKUP/BATV` and the web |
-| `amc_diag` | GPIO PD8/PD10/PD12/PD14 | `null` entries allowed |
+| `amc_diag` | GPIO PD8/PD10/PD12/PD14, **debounced since 0.13.2** (10 ms polls: 3 lows = 0, 10 highs = 1) | `null` entries allowed |
+| `remote.net` | 0.13.2: last `net` from the RPi `{internet, server, age_s}` (`null` entries = not reported), `null` if none in this session | |
+| `amc_diag_raw`, `amc_diag_glitch`, `amc_diag_edges` | 0.13.2: pin level now; short lows (1-2 polls) that did not confirm; EXTI falling edges since boot | per channel |
+| `acq.ct.ma`, `pq.p_dw/s_dva/q_dvar` | 0.13.2: below 25 mA (CT noise floor, ~12 mA with no load) the current, P, S and Q read 0 and no energy is added | |
 | `flash[]` | JEDEC ID read once at boot via `w25q128` driver | cached, not re-read per request |
 | `net.*` | CycloneTCP interface + PHY probe | `mode` becomes `dhcp` when the DHCP lease is used |
 | `sys.*` | `xPortGetFreeHeapSize`, `xPortGetMinimumEverFreeHeapSize`, `uxTaskGetSystemState`, `DebugLog_GetStats` | `stack_free` in words |
@@ -122,7 +125,8 @@ or driver state; the page labels raw values and does not interpret polarity.
 |---|---|
 | `enabled`, `lines` | detector running; bit mask of watched lines (AMC fitted, rail settled, DIAG high) |
 | `blind`, `blind_s` | every output OFF (mains surges not visible); total blind seconds |
-| `total`, `switching`, `cm_suspect` | lifetime counts (never reset, D5); self-test events are not counted |
+| `total`, `switching`, `cm_suspect` | counts since the last serial `CLRSURGE` (D5 revised 0.13.2); self-test events are not counted |
+| `mains_edge`, `meas_fault`, `clears` | 0.13.2: events near the supply going away / coming back, repeating measurement-fault events (both no wear); number of `CLRSURGE` |
 | `ignored`, `lost`, `collapsed` | stuck/forced or CT spikes at an AC dip; ISR queue overflow; counted but not stored one by one (rate limit 20/min/line) |
 | `by_line[4][4]`, `by_line_switching[4][4]` | count per line (CH1..CH4) and level (L1..L4) |
 | `mov[5]` | `{name, l3, l4, wear_ppm}` for R120 (input), R102, R107, R113, R119; 1,000,000 ppm = 100 % |
@@ -136,7 +140,7 @@ or driver state; the page labels raw values and does not interpret polarity.
 `{"rtc_s", "uptime_ms", "last_seq", "events":[{seq, rtc_s, up_ms, type, origin, level, lines, negative,
 on, movs, cm, peak_dv, t_over_us, t_clip_us, wear_ppm, collapsed}]}`, newest first. Without `before`:
 the RAM list (16, filled from flash at boot). With `before`: flash chip 2, up to 50 events with
-seq < `before`. `type` = `surge` / `switching` / `cm_suspect` / `test` / `collapsed`.
+seq < `before`. `type` = `surge` / `switching` / `cm_suspect` / `test` / `collapsed` / `mains_edge` / `meas_fault` (0.13.2).
 
 
 ## Firmware implementation (Phase 0.5, branch `feature/status-web`)

@@ -21,6 +21,7 @@ Body begins with a two-hex-digit caller-selected sequence, followed by a comma:
 | `02,SET,5` | Set the four output latch bits to hex `5` (IO3..IO0 = 0101) |
 | `03,WDTTEST` | Watchdog test: the default task stops its heartbeat, the Supervisor stops kicking after 2 s and the STWD100 resets the board ~1.6 s later (with jumper DIS_WDT fitted it only logs). Relays keep their state. Reply `03,WDTTEST,STARTED` |
 | `03,CLRSAFE` | Clear the boot-loop reset counter (safe mode, Phase 4); reply `03,CLRSAFE,OK`, effective at the next reset |
+| `03,CLRSURGE,51EF` | Clear every surge counter and the MOV wear (`board_wear` back to OK), 0.13.2, D5 revised. The argument is the last 4 hex digits of the board MAC (`02:56:7A:73:51:EF` -> `51EF`). Logs event `SURGE_CLEAR` and writes a checkpoint at once. Reply `03,CLRSURGE,OK`, `ERR,MAC` (wrong board / network not started) or `ERR,STORAGE` (surge partition not READY). **Serial only**: no web or remote equivalent |
 
 Examples on wire (`\r\n` follows each line):
 

@@ -128,9 +128,10 @@ proof ของบอร์ด = hex( HMAC_SHA256(key, "SSW1-BOARD:" + nonce_rpi
 | `CONFIG` | `remote` | ค่าตั้งของบอร์ดเปลี่ยน (`remote: true` = ค่าตั้ง remote link) |
 | `FORMAT` | — | storage ถูก format |
 | `FIRMWARE` | `state`, `result`, `version` | ขั้นตอนและผลการ update firmware: `result` = `NONE`, `COMMITTED`, `ROLLED_BACK`, `INSTALL_FAILED`, `RESTORED`, `REPAIRED` |
-| `SURGE` | `surge_seq16`, `kind`, `origin`, `level`, `lines`, `negative`, `on`, `movs`, `cm`, `peak_v_x10` หรือ `collapsed`, `t_over_us`, `t_clip_us` | ตรวจพบ surge (fw ≥ 0.12.0) `kind` = `surge` / `switching` (จากการสั่งรีเลย์) / `cm_suspect` (สงสัย common mode) / `test` (self-test ในโรงงาน **ไม่นับ**) / `collapsed` (เกิน 20 ครั้ง/นาที/ช่อง: จำนวนที่ไม่ได้บันทึกแยกอยู่ใน `collapsed` แต่นับในตัวนับครบ) `origin` = `incoming` / `load_side` / `unknown`, `level` 1–4 (0 = CT spike หรือ collapsed), `lines`/`on` = รายการช่อง, `peak_v_x10` ≈ 4950 แปลว่าแรงดัน clip (เกินที่วัดได้) `surge_seq16` = 16 บิตล่างของเลข surge บนบอร์ด ข้อมูลเต็มขอได้จาก `GET /api/surge` ของบอร์ด |
+| `SURGE` | `surge_seq16`, `kind`, `origin`, `level`, `lines`, `negative`, `on`, `movs`, `cm`, `peak_v_x10` หรือ `collapsed`, `t_over_us`, `t_clip_us` | ตรวจพบ surge (fw ≥ 0.12.0) `kind` = `surge` / `switching` (จากการสั่งรีเลย์) / `cm_suspect` (สงสัย common mode) / `test` (self-test ในโรงงาน **ไม่นับ**) / `collapsed` (เกิน 20 ครั้ง/นาที/ช่อง: จำนวนที่ไม่ได้บันทึกแยกอยู่ใน `collapsed` แต่นับในตัวนับครบ) / `mains_edge` (fw ≥ 0.13.2: เกิดตอนไฟเข้าหรือไฟหาย **ไม่นับ wear**) / `meas_fault` (fw ≥ 0.13.2: เกิดซ้ำทุกรอบไฟ = วงจรวัดผิดปกติ **ไม่นับ wear**) `origin` = `incoming` / `load_side` / `unknown`, `level` 1–4 (0 = CT spike หรือ collapsed), `lines`/`on` = รายการช่อง, `peak_v_x10` ≈ 4950 แปลว่าแรงดัน clip (เกินที่วัดได้) `surge_seq16` = 16 บิตล่างของเลข surge บนบอร์ด ข้อมูลเต็มขอได้จาก `GET /api/surge` ของบอร์ด |
 | `WATCHDOG` | `task`, `age_ms`, `at_up_s` | ส่งตอน boot เมื่อรอบก่อนหน้าบอร์ด reset เพราะ watchdog (fw ≥ 0.12.4): task ที่หยุดตอบ (`none` = boot ไม่เสร็จ), อายุ heartbeat ตอนนั้น, uptime ตอนนั้น ควรแจ้งทีม SmartSwitch |
-| `SURGE_WEAR` | `board_wear`, `worst_ppm`, `mov` | ระดับการสึกของ MOV ขึ้น (`WARN` 50 %, `REPLACE_BOARD` 100 %; ไม่มีการ reset) **`REPLACE_BOARD` = ต้องเปลี่ยนบอร์ด** |
+| `SURGE_WEAR` | `board_wear`, `worst_ppm`, `mov` | ระดับการสึกของ MOV ขึ้น (`WARN` 50 %, `REPLACE_BOARD` 100 %; ล้างได้ทาง serial ที่บอร์ดเท่านั้น) **`REPLACE_BOARD` = ต้องเปลี่ยนบอร์ด** |
+| `SURGE_CLEAR` | `board_wear_before`, `worst_ppm_before`, `surges_before`, `surge_seq` | fw ≥ 0.13.2: ตัวนับ surge และ wear ถูกล้างด้วยคำสั่ง serial ที่บอร์ด (ทำในโรงงานหลังทดสอบ) ถ้าเห็นในตู้ที่ติดตั้งแล้วแปลว่ามีคนต่อสายที่บอร์ด |
 
 event ชนิดที่บอร์ดรุ่นใหม่กว่าอาจเพิ่มเข้ามาจะมี `type` ที่ไม่อยู่ในตารางนี้ ให้เก็บหรือข้ามไป อย่าถือเป็น error
 
@@ -139,6 +140,16 @@ event ชนิดที่บอร์ดรุ่นใหม่กว่า�
 - `ack`, `result`: ดูหัวข้อ 7.1
 - `data`: คำตอบของ `get` (7.2)
 - `pong`, `error`: ดู 5 และ 10
+
+### 6.4 `net_query` ถามสถานะอินเทอร์เน็ต (fw ≥ 0.13.2)
+
+```json
+{"t":"net_query","id":"b17"}
+```
+
+บอร์ดส่งข้อความนี้**เฉพาะเมื่อ RPi เคยส่ง `net` (7.5) มาแล้วใน session นั้น** (RPi รุ่นที่ยังไม่รองรับจะไม่ได้รับเลย)
+ทุก 60 วินาที และทันทีเมื่อช่างเปิดหน้า NET บนจอ OLED RPi ตอบด้วย `net` พร้อม `id` เดียวกัน
+(ถ้า RPi ส่ง `error` กลับมา บอร์ดไม่ตอบ)
 
 ## 7. คำขอจาก RPi
 
@@ -217,6 +228,33 @@ event ชนิดที่บอร์ดรุ่นใหม่กว่า�
 (ถ้าเวลาของ RPi ถูกต้อง) บอร์ดตอบ `{"t":"ack","id":"t1","ok":true}` แล้วใช้เวลานี้กับ status และ event ถัดไป
 เวลาก่อนปี 2024 ถูกปฏิเสธ (`ok:false`, `INVALID`) event ที่เกิดก่อนบอร์ดได้เวลาครั้งแรกจะมี `unix: null`
 
+### 7.5 `net` สถานะอินเทอร์เน็ตที่ RPi เห็น (fw ≥ 0.13.2)
+
+```json
+{"t":"net","id":"b17","internet":true,"server":true}
+```
+
+บอร์ด**ไม่ต่อออกนอก LAN ของตู้เอง** จึงให้ RPi บอกว่าตู้ออกอินเทอร์เน็ตได้หรือไม่ ใช้แสดงบนจอ OLED ให้ช่างหน้างาน
+(ช่างไม่มีจอหรือคอมพิวเตอร์อื่น)
+
+| field | ความหมาย |
+|---|---|
+| `internet` | `true` = RPi ออกอินเทอร์เน็ตได้ (RPi เลือกวิธีตรวจเอง เช่น HTTPS ไปที่ server หรือ DNS) |
+| `server` | `true` = RPi ส่งข้อมูลถึง server ปลายทาง (NARIT) ได้ล่าสุด ไม่มี field นี้ = ไม่รู้ |
+| `id` | ใส่ `id` ของ `net_query` ที่ตอบ หรือค่าใดก็ได้ (ไม่บังคับ) |
+
+- RPi **ควรส่ง `net` ทันทีหลัง handshake** (หลัง `time`) และทุกครั้งที่สถานะเปลี่ยน หลังจากนั้นตอบ `net_query`
+- บอร์ดไม่ตอบข้อความนี้ ค่าที่ได้ล่าสุดเก่ากว่า 3 นาทีถือว่าไม่รู้ (`?` บนจอ)
+- แสดงใน status: `remote.net` = `{"internet","server","age_s"}` หรือ `null`
+
+จอ OLED หน้า NET (128×32):
+
+```
+NET OK              <- ตัวใหญ่: NET OK / NO NET / NO PI / NO LAN / NET ?
+PI OK INET OK SRV OK
+IP 10.80.3.220
+```
+
 ## 8. พฤติกรรมของรีเลย์ที่ทีม RPi ต้องรู้
 
 ### 8.1 ความหมายของคำสั่ง
@@ -284,7 +322,8 @@ event ชนิดที่บอร์ดรุ่นใหม่กว่า�
 | `sys.reset_cause`, `sys.reset_count` | string, count | สาเหตุการรีสตาร์ทล่าสุด |
 | `sys.safe_mode` | bool | บอร์ดรีสตาร์ทซ้ำบ่อยจนเข้า safe mode ต้องมีคนตรวจ |
 | `storage.state` | `READY` / อื่นๆ | flash เก็บข้อมูลทำงานปกติ (`MIGRATING` ไม่กี่วินาทีหลังบูตแรกของ fw 0.12.2 ขึ้นไป) |
-| `surge.total`, `surge.switching`, `surge.cm_suspect` | count | จำนวน surge / switching transient / สงสัย common mode ตลอดอายุบอร์ด (ไม่ reset, fw ≥ 0.12.0) |
+| `surge.total`, `surge.switching`, `surge.cm_suspect` | count | จำนวน surge / switching transient / สงสัย common mode (fw ≥ 0.12.0) นับตั้งแต่ล้างครั้งล่าสุด: ตั้งแต่ 0.13.2 ล้างได้ทาง serial ที่บอร์ดเท่านั้น (event `SURGE_CLEAR`) |
+| `surge.mains_edge`, `surge.meas_fault`, `surge.clears` | count | fw ≥ 0.13.2: event ตอนไฟเข้า/หาย, event วงจรวัดผิดปกติ (ทั้งสองไม่นับ wear), จำนวนครั้งที่ล้าง |
 | `surge.by_line[4][4]` | count | surge ต่อช่อง × level 1–4 |
 | `surge.board_wear` | `OK`/`WARN`/`REPLACE_BOARD` | การสึกของ MOV บนบอร์ด (ประมาณการ ตาราง placeholder จนกว่าจะ calibrate) |
 | `surge.mov[5]` | `name`, `l3`, `l4`, `wear_ppm` | MOV แต่ละตัว (R120 = ด้านเข้า) `wear_ppm` 1,000,000 = 100 % |
@@ -297,7 +336,7 @@ event ชนิดที่บอร์ดรุ่นใหม่กว่า�
 | `storage.write_errors`, `storage.dropped` | count | เขียน flash ไม่สำเร็จ / ข้อมูลตกคิว (ควรเป็น 0 ทั้งคู่) |
 
 | `time.valid`, `time.unix` | bool, s | บอร์ดได้เวลาจาก RPi แล้วหรือยัง, เวลาปัจจุบัน |
-| `remote.*` | | สถานะ remote link ที่บอร์ดเห็น (`state`, `peer`, `connected_s`, `commands`, `rejected`, ค่าตั้ง) ไม่มี key |
+| `remote.*` | | สถานะ remote link ที่บอร์ดเห็น (`state`, `peer`, `connected_s`, `commands`, `rejected`, ค่าตั้ง) ไม่มี key; `remote.net` (fw ≥ 0.13.2) = ค่า `net` ล่าสุดจาก RPi (7.5) |
 
 ### 9.2 field สำหรับวินิจฉัย
 
@@ -471,6 +510,7 @@ send({"t": "relay", "id": "narit-000123", "action": "POWER_CYCLE", "channels": [
 | 0.12.2 | `storage.layout` = 2, `storage.surge`; ครั้งแรกที่บูตบอร์ดที่มีข้อมูลรุ่นเก่า `storage.state` อาจเป็น `MIGRATING` ไม่กี่วินาที |
 | 0.12.4 | แก้ bug watchdog reset ปลอม (บอร์ด reset เองทุกไม่กี่ชั่วโมงเมื่อไม่มี jumper DIS_WDT); event `WATCHDOG`; `sys.watchdog.prev_stop` |
 | 0.12.3 | `storage.hourly_records`; ประวัติรายชั่วโมง ~7.5 ปี; HTTP `GET /api/history?range=24h\|7d\|30d\|90d\|1y\|5y` (9.4) |
+| 0.13.2 | **ขอให้ทีม RPi ทำ:** ส่ง `net` (7.5) หลัง handshake / เมื่อสถานะเปลี่ยน และตอบ `net_query` (6.4) เพื่อให้จอ OLED บอกช่างว่าตู้ออกเน็ตได้ (ถ้ายังไม่ทำ จอขึ้น `NET ?` และบอร์ดไม่ส่ง `net_query`); event ใหม่ `SURGE_CLEAR` (`board_wear_before`, `worst_ppm_before`, `surges_before`, `surge_seq`): ตัวนับ surge ถูกล้างทาง serial ที่บอร์ด (ทำในโรงงาน); `SURGE.kind` ใหม่ `mains_edge`, `meas_fault` (ไม่นับ wear); `surge.mains_edge`, `surge.meas_fault`, `surge.clears`; `amc_diag` เป็นค่าหลัง debounce และมี `amc_diag_raw`, `amc_diag_glitch`, `amc_diag_edges`; กระแส CT ต่ำกว่า 25 mA แสดงเป็น 0 และไม่สะสมพลังงาน (ก่อนหน้านี้ไม่มีโหลดก็นับ ~2.5 W) |
 | 0.13.1 | DHCP ไม่หยุดลองอีกแล้ว: ถ้าไม่ได้ IP ใน 10 s บอร์ดใช้ 192.168.0.223 ชั่วคราวแต่ยังขอ DHCP ต่อ พอ 4G router พร้อม (บูตช้ากว่าบอร์ด หรือหลังไฟดับแล้วกลับ) บอร์ดได้ IP วงของตู้เองโดยไม่ต้องรีเซ็ต ก่อน 0.13.1 ค้างที่ .223 จนรีเซ็ต และคุยกับ Pi ไม่ได้; ไม่มี field เปลี่ยน |
 | 0.13.0 | **เปลี่ยนพฤติกรรม:** จำสถานะรีเลย์ข้ามไฟดับ (8.3) ไม่ต้องสั่ง `SET_OFF` ซ้ำหลังไฟกลับ; `SET_OFF` ตอนไม่มี 24 V ถูกยอมรับ; event `RULE_C` = power-cycle ถูกจบเพราะไฟ 24 V หาย; event ใหม่ `RELAY_RESTORE`; `control.commanded`, `control.retain_note` |
 

@@ -48,6 +48,8 @@ typedef enum {
                             c: uptime s at that moment, d: supervisor phase (0.12.4) */
   ST_EV_RETAIN,          /* expander lost power, relay state from BKP9R (0.13.0): a: OFF mask restored,
                             b: pins found as inputs, c: 1 = BKP9R valid */
+  ST_EV_SURGE_CLEAR,     /* serial CLRSURGE (0.13.2): a: board wear before, b: worst MOV wear ppm before,
+                            c: surges counted before, d: surge seq at the clear */
 } StEventType;
 
 typedef struct {

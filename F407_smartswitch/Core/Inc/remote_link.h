@@ -30,6 +30,19 @@ typedef struct {
 /* Default task, after EthProbe_Start (not in safe mode). */
 bool RemoteLink_Start(void);
 void RemoteLink_GetStatus(RemoteStatus *out);
+
+/* Internet as the RPi sees it (0.13.2, message "net"; the board itself never connects outside
+ * the cabinet LAN). The RPi sends "net" after the handshake and when it changes; once it has, the
+ * board asks again with "net_query" every 60 s and on RemoteLink_AskNet (OLED NET page). */
+typedef struct {
+  bool connected;            /* remote link in CONNECTED */
+  bool known;                /* a "net" arrived in this session */
+  int8_t internet, server;   /* 1 yes, 0 no, -1 not reported */
+  uint32_t age_s;            /* since that "net" (UINT32_MAX: none) */
+} RemoteNet;
+#define REMOTE_NET_STALE_S 180U
+void RemoteLink_GetNet(RemoteNet *out);
+void RemoteLink_AskNet(void);
 const char *RemoteLink_StateName(RemoteState s);
 
 #endif

@@ -11,6 +11,7 @@
 #include "fw_version.h"
 #include "i2c_bus.h"
 #include "power.h"
+#include "remote_link.h"
 #include "ssw_oled.h"
 #include "storage.h"
 #include "supervisor.h"
@@ -282,8 +283,39 @@ static void drawUpdate(void)
   SswOled_Text(fb, 0, 3, "DO NOT POWER OFF", false);
 }
 
-/* Pages: main, each alert, info. */
-static unsigned pageCount(void) { return 2U + alertCount; }
+/* NET page (0.13.2, layout A chosen by the owner 2026-12-12): one big answer for the installer,
+ * then where it stops. 128 x 32: big text = 10 characters, small lines = 21. INET / SRV come from
+ * the RPi ("net" message); the board never connects outside the cabinet LAN. */
+static const char *netWord(const RemoteNet *n, int8_t v)
+{
+  if (!n->connected) return "--";
+  if (!n->known || n->age_s > REMOTE_NET_STALE_S || v < 0) return "?";
+  return v ? "OK" : "NO";
+}
+
+static void drawNet(void)
+{
+  char t[32];
+  RemoteNet n;
+  RemoteLink_GetNet(&n);
+  bool lan = eth.available && eth.powered && eth.link && eth.addressValid;
+  bool fresh = n.known && n.age_s <= REMOTE_NET_STALE_S;
+  const char *big = !lan ? "NO LAN" : !n.connected ? "NO PI" : !fresh || n.internet < 0 ? "NET ?" :
+                    (n.internet == 0 || n.server == 0) ? "NO NET" : "NET OK";
+  SswOled_TextBig(fb, 0, 0, big);
+  (void)snprintf(t, sizeof t, "PI %s INET %s SRV %s", n.connected ? "OK" : "--", netWord(&n, n.internet), netWord(&n, n.server));
+  SswOled_Text(fb, 0, 2, t, false);
+  if (Boot_SafeMode()) (void)snprintf(t, sizeof t, "LAN off (safe mode)");
+  else if (!eth.available) (void)snprintf(t, sizeof t, "LAN starting");
+  else if (!eth.powered) (void)snprintf(t, sizeof t, "LAN off (battery)");
+  else if (!eth.link) (void)snprintf(t, sizeof t, "LAN: no cable");
+  else if (!eth.addressValid) (void)snprintf(t, sizeof t, "LAN: waiting for IP");
+  else (void)snprintf(t, sizeof t, "IP %s%s", eth.ip, eth.dhcp ? "" : " S");
+  SswOled_Text(fb, 0, 3, t, false);
+}
+
+/* Pages: main, each alert, NET, info. */
+static unsigned pageCount(void) { return 3U + alertCount; }
 
 static void render(void)
 {
@@ -293,6 +325,7 @@ static void render(void)
   if (page >= n) page = 0;
   if (page == 0U) drawMain();
   else if (page <= alertCount) drawAlert(&alerts[page - 1U]);
+  else if (page == alertCount + 1U) drawNet();
   else drawInfo();
 }
 
@@ -478,7 +511,10 @@ static void oledService(TickType_t now, bool input)
   bool live = controlMode || holding || level == LV_UPDATE;
   bool turn = !live && (now - pageSince) >= pdMS_TO_TICKS(PAGE_MS);
   if (input && !wantDim && !live) turn = true;              /* short press steps to the next page */
-  if (turn) { page = (page + 1U) % pageCount(); pageSince = now; }
+  if (turn) {
+    page = (page + 1U) % pageCount(); pageSince = now;
+    if (page == alertCount + 1U) RemoteLink_AskNet();       /* fresh answer while the installer looks */
+  }
   if (live || turn || input || (now - lastDraw) >= pdMS_TO_TICKS(REDRAW_MS)) {
     SswOled_Clear(fb);
     if (level == LV_UPDATE) drawUpdate();
