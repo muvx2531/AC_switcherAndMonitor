@@ -16,6 +16,27 @@ Branch `feature/phase2-control`. Design: `docs/architecture/tasks/control.md`.
 | Debug hooks | `main.c` | `relayPatternRequest` / `relay3TestRequest` removed (they wrote the PCA directly) |
 | Web | `web_server.c`, `web_auth.c`, `web/index.html` | Sign-in, relay commands, outcomes, `control` in `/api/status`. See `docs/web-status-api.md` |
 
+## Channel enable (0.14.0)
+
+Boards may be built with only some outputs fitted (no relay and no AMC3330 on the others: floating
+ADC inputs read 47-64 V as VALID). `StConfig.ch_enabled` (flash config byte `dis`, 0 = all enabled,
+so older configs and a missing/corrupt config mean all enabled) is loaded after `Storage_Init` with
+`Control_LoadEnabled`. `Control_EnabledMask()` is read by Acquisition (state `DISABLED`, no
+reference line, no surge watch, DIAG reads OK), power quality (no supply/contact use), the OLED
+(`n:--`) and the web/remote/serial adapters.
+
+- Relay commands with a disabled channel: `Control_Submit` returns `CHANNEL_DISABLED`; one already
+  queued gets outcome `REJECTED` / `CHANNEL_DISABLED`. Serial `SET` sends ON only to enabled channels.
+- `Control_SetEnabled(mask, source)` queues `CTRL_SET_ENABLE`: the task cancels power-cycles and writes
+  latch LOW on channels being disabled (I2 (d)), then switches the mask, queues it to Storage
+  (`Storage_SetChannelMask`, retried each loop if the queue is full) and logs `ST_EV_CHANNELS`.
+  Refused without a writable config (`STORAGE`), with the state unknown while disabling, in button
+  control mode, or when the release write fails (`I2C`, the load is brought back ON by the retry).
+- Every loop `enforceDisabled` releases a disabled channel whose latch is HIGH (I2 (e), at most once a
+  second; logged as `CHANNELS` with a = b, source SYSTEM).
+- Safe mode never loads the stored config: all channels enabled.
+- Adapters: web `POST /api/channels` (password), remote `channels` message, serial `CHEN`.
+
 ## Web sign-in (bench version)
 
 - One shared password for every board, from the untracked `Core/Inc/web_secrets.h`

@@ -474,6 +474,14 @@ static void oevent(const StEvent *e)
       oput("\"WATCHDOG\",\"task\":\"%s\",\"age_ms\":%ld,\"at_up_s\":%ld",
            (a >= 0 && a < (int32_t)SUP_TASK_COUNT) ? Supervisor_TaskName((SupTask)a) : "none", (long)b, (long)c);
       break;
+    case ST_EV_CHANNELS: {
+      uint32_t src = (uint32_t)c & 255U;
+      oput("\"CHANNELS\",\"old\":"); ochannels((uint32_t)a);
+      oput(",\"new\":"); ochannels((uint32_t)b);
+      oput(",\"old_mask\":%ld,\"new_mask\":%ld,\"source\":\"%s\",\"released\":", (long)a, (long)b, src < 5U ? sources[src] : "UNKNOWN");
+      ochannels(((uint32_t)c >> 8) & 15U);
+      break;
+    }
     case ST_EV_SURGE_CLEAR:
       oput("\"SURGE_CLEAR\",\"board_wear_before\":\"%s\",\"worst_ppm_before\":%ld,\"surges_before\":%ld,\"surge_seq\":%ld",
            Surge_WearName((uint8_t)a), (long)b, (long)c, (long)e->d);
@@ -588,6 +596,48 @@ static void handleRelay(const char *msg, const char *id)
   sendAck(c);
 }
 
+/* {"t":"channels","id":..,"actor":..,"enabled":[1,3,4]} or "enabled_mask":13 (0.14.0): set the
+ * channel enable mask; without either field: read it. Reply: ack with the resulting mask. Not
+ * rate-limited (config, not a relay command); refused in button control mode like relay commands. */
+static void handleChannels(const char *msg, const char *id)
+{
+  uint32_t ch[8], mask = 0;
+  char actor[33];
+  bool set = jfind(msg, "enabled") != NULL || jfind(msg, "enabled_mask") != NULL, ok = true;
+  const char *err = NULL;
+  uint8_t rel = 0U;
+  if (set) {
+    if (jfind(msg, "enabled") != NULL) {
+      int n = jarr(msg, "enabled", ch, 8);
+      if (n < 0) ok = false;
+      for (int i = 0; ok && i < n; i++) {
+        if (ch[i] < 1U || ch[i] > CONTROL_CHANNELS || (mask & (1U << (ch[i] - 1U)))) ok = false;
+        else mask |= 1U << (ch[i] - 1U);
+      }
+      if (ok && jfind(msg, "enabled_mask") != NULL) ok = false;          /* one form only */
+    } else if (!jnum(msg, "enabled_mask", &mask) || mask > CONTROL_ALL_CHANNELS) ok = false;
+    if (ok && (!jstr(msg, "actor", actor, sizeof(actor)) || actor[0] == '\0')) ok = false;
+    if (!ok) err = "INVALID";
+    else {
+      uint8_t old = Control_EnabledMask();
+      err = Control_SetEnabled((uint8_t)mask, SRC_REMOTE, &rel);
+      if (err == NULL && old != (uint8_t)mask) {
+        int32_t w[2] = {0, 0};
+        memcpy(w, actor, strnlen(actor, 8));
+        Storage_LogEvent(ST_EV_REMOTE_CMD, 0, w[0], w[1], 0);   /* who: request id 0 = channel config */
+      }
+    }
+    count(err ? &st.rejected : &st.commands);
+    (void)DebugLog_Printf("REMOTE: channels %X -> %s%s\r\n", (unsigned)mask, err ? "rejected " : "applied", err ? err : "");
+  }
+  uint8_t em = Control_EnabledMask();
+  oput("{\"t\":\"ack\",\"id\":"); ostr(id);
+  if (err) oput(",\"ok\":false,\"error\":\"%s\"", err); else oput(",\"ok\":true");
+  oput(",\"enabled_mask\":%u,\"enabled\":", (unsigned)em); ochannels(em);
+  if (set && !err) { oput(",\"released\":"); ochannels(rel); }
+  oput("}"); oend();
+}
+
 static void pollResults(void)
 {
   for (unsigned int i = 0; i < CMD_SLOTS; i++) {
@@ -687,6 +737,7 @@ static void handleLine(const char *msg)
   for (const char *p = id; idOk && *p; p++) if ((unsigned char)*p < 0x20U || *p == '"' || *p == '\\') idOk = false;
   if (!idOk) { ostdError(NULL, "MISSING_ID"); return; }
   if (strcmp(t, "relay") == 0) handleRelay(msg, id);
+  else if (strcmp(t, "channels") == 0) handleChannels(msg, id);
   else if (strcmp(t, "get") == 0) handleGet(msg, id);
   else if (strcmp(t, "ping") == 0) { oput("{\"t\":\"pong\",\"id\":"); ostr(id); oput("}"); oend(); }
   else if (strcmp(t, "time") == 0) {
@@ -736,11 +787,17 @@ static void closeSock(void)
   sock = NULL;
 }
 
+/* Remote link settings changed since cfg was read. 0.14.0: only the remote fields count, so a
+ * channel enable change (also sent over this link) does not drop the session. */
 static bool configChanged(uint32_t seq)
 {
   static StConfig now __attribute__((section(".ccmbss")));
   Storage_GetConfig(&now);
-  return now.seq != seq;
+  if (now.seq == seq) return false;
+  const StRemoteConfig *a = &now.remote, *b = &cfg.remote;
+  return a->enabled != b->enabled || a->ip_first != b->ip_first || a->ip_last != b->ip_last ||
+         a->min_gap_s != b->min_gap_s || a->max_per_min != b->max_per_min || a->interval_s != b->interval_s ||
+         a->port != b->port || a->fixed_ip != b->fixed_ip || strncmp(a->key, b->key, sizeof(a->key)) != 0;
 }
 
 static bool networkUp(void)

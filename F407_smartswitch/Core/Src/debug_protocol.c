@@ -75,8 +75,11 @@ static const char *submitAndWait(CtrlType type, uint8_t mask)
 
 static const char *applyPattern(uint8_t value)
 {
+  /* 0.14.0: OFF on a disabled channel is refused; SET_ON is sent only to enabled channels */
+  uint8_t en = Control_EnabledMask();
+  if (value & (uint8_t)~en & CONTROL_ALL_CHANNELS) return "CHANNEL_DISABLED";
   const char *reason = submitAndWait(CTRL_SET_OFF, value & CONTROL_ALL_CHANNELS);
-  if (reason == NULL) reason = submitAndWait(CTRL_SET_ON, (uint8_t)(~value) & CONTROL_ALL_CHANNELS);
+  if (reason == NULL) reason = submitAndWait(CTRL_SET_ON, (uint8_t)(~value) & en & CONTROL_ALL_CHANNELS);
   return reason;
 }
 
@@ -117,6 +120,20 @@ static void handleLine(char *line)
     bool ok = Storage_SetConfig(&c);
     if (ok) Storage_LogEvent(ST_EV_CONFIG, (int32_t)c.amc_fitted, (int32_t)c.ct_phase_cdeg, 0, 0);
     (void)snprintf(body, sizeof(body), "%s,CFG,%s", seq, ok ? "QUEUED" : "ERR"); response(body); return;
+  }
+  if (strcmp(line + 4, "CHEN") == 0 || (strncmp(line + 4, "CHEN,", 5) == 0 && strlen(line + 4) == 6U)) {
+    /* channel enable mask (0.14.0): CHEN = read, CHEN,<hex 0-F> = set (bit0 = CH1). Applies at once:
+     * disabled channels get their coil released first. Reply CHEN,<mask>[,<released>]. */
+    if (line[8] == '\0') {
+      (void)snprintf(body, sizeof(body), "%s,CHEN,%X", seq, Control_EnabledMask()); response(body); return;
+    }
+    int v = hexDigit(line[9]);
+    if (v < 0) { (void)snprintf(body, sizeof(body), "%s,ERR,INVALID", seq); response(body); return; }
+    uint8_t rel = 0U;
+    const char *reason = Control_SetEnabled((uint8_t)v, SRC_SERIAL, &rel);
+    if (reason != NULL) (void)snprintf(body, sizeof(body), "%s,ERR,%s", seq, reason);
+    else (void)snprintf(body, sizeof(body), "%s,CHEN,%X,%X", seq, Control_EnabledMask(), rel);
+    response(body); return;
   }
   if (strcmp(line + 4, "FLSCAN") == 0) {    /* read-only whole-chip flash scan, results in the log */
     extern volatile uint32_t flashTestRequest;

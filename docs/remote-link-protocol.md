@@ -131,6 +131,7 @@ proof ของบอร์ด = hex( HMAC_SHA256(key, "SSW1-BOARD:" + nonce_rpi
 | `SURGE` | `surge_seq16`, `kind`, `origin`, `level`, `lines`, `negative`, `on`, `movs`, `cm`, `peak_v_x10` หรือ `collapsed`, `t_over_us`, `t_clip_us` | ตรวจพบ surge (fw ≥ 0.12.0) `kind` = `surge` / `switching` (จากการสั่งรีเลย์) / `cm_suspect` (สงสัย common mode) / `test` (self-test ในโรงงาน **ไม่นับ**) / `collapsed` (เกิน 20 ครั้ง/นาที/ช่อง: จำนวนที่ไม่ได้บันทึกแยกอยู่ใน `collapsed` แต่นับในตัวนับครบ) / `mains_edge` (fw ≥ 0.13.2: เกิดตอนไฟเข้าหรือไฟหาย **ไม่นับ wear**) / `meas_fault` (fw ≥ 0.13.2: เกิดซ้ำทุกรอบไฟ = วงจรวัดผิดปกติ **ไม่นับ wear**) `origin` = `incoming` / `load_side` / `unknown`, `level` 1–4 (0 = CT spike หรือ collapsed), `lines`/`on` = รายการช่อง, `peak_v_x10` ≈ 4950 แปลว่าแรงดัน clip (เกินที่วัดได้) `surge_seq16` = 16 บิตล่างของเลข surge บนบอร์ด ข้อมูลเต็มขอได้จาก `GET /api/surge` ของบอร์ด |
 | `WATCHDOG` | `task`, `age_ms`, `at_up_s` | ส่งตอน boot เมื่อรอบก่อนหน้าบอร์ด reset เพราะ watchdog (fw ≥ 0.12.4): task ที่หยุดตอบ (`none` = boot ไม่เสร็จ), อายุ heartbeat ตอนนั้น, uptime ตอนนั้น ควรแจ้งทีม SmartSwitch |
 | `SURGE_WEAR` | `board_wear`, `worst_ppm`, `mov` | ระดับการสึกของ MOV ขึ้น (`WARN` 50 %, `REPLACE_BOARD` 100 %; ล้างได้ทาง serial ที่บอร์ดเท่านั้น) **`REPLACE_BOARD` = ต้องเปลี่ยนบอร์ด** |
+| `CHANNELS` | `old`, `new`, `old_mask`, `new_mask`, `source`, `released` | fw ≥ 0.14.0: ชุดช่องที่เปิดใช้ (channel enable) เปลี่ยน `source` = `WEB` / `SERIAL` / `REMOTE` / `SYSTEM` (`SYSTEM` และ `old` = `new` = บอร์ดคืนไฟช่องที่ปิดใช้งานเอง เช่นตอนบูต) `released` = ช่องที่ถูกคืนไฟ (load ON) เพราะการเปลี่ยนนี้ |
 | `SURGE_CLEAR` | `board_wear_before`, `worst_ppm_before`, `surges_before`, `surge_seq` | fw ≥ 0.13.2: ตัวนับ surge และ wear ถูกล้างด้วยคำสั่ง serial ที่บอร์ด (ทำในโรงงานหลังทดสอบ) ถ้าเห็นในตู้ที่ติดตั้งแล้วแปลว่ามีคนต่อสายที่บอร์ด |
 
 event ชนิดที่บอร์ดรุ่นใหม่กว่าอาจเพิ่มเข้ามาจะมี `type` ที่ไม่อยู่ในตารางนี้ ให้เก็บหรือข้ามไป อย่าถือเป็น error
@@ -196,6 +197,25 @@ event ชนิดที่บอร์ดรุ่นใหม่กว่า�
 แต่ตอบ `ack` / `result` เดิมกลับไป บอร์ดจำ `id` ล่าสุดได้ 32 รายการ ภายในการเชื่อมต่อเดียวกัน
 ถ้าการเชื่อมต่อหลุดก่อนได้ `result` ให้ดูผลจาก event `RELAY` (ขอย้อนหลังด้วย `get events`) หรือจาก
 `control.effective` ใน status แทนการส่งซ้ำ
+
+### 7.1b `channels` อ่าน / ตั้งช่องที่ติดตั้งจริง (fw ≥ 0.14.0)
+
+บอร์ดบางรุ่นประกอบมาไม่ครบ 4 ช่อง (ไม่มีรีเลย์และ AMC3330 บางช่อง) ช่องที่ปิดใช้งาน (disabled) ไม่รับคำสั่งรีเลย์
+ไม่วัดแรงดัน ไม่ถูกใช้เป็นสาย reference ของกำลังไฟฟ้า ไม่ตรวจ surge / contact / DIAG และโหลดได้ไฟตลอด (NC)
+
+```json
+{"t":"channels","id":"c1"}
+{"t":"channels","id":"c2","actor":"tester","enabled":[3,4]}
+{"t":"channels","id":"c3","actor":"tester","enabled_mask":12}
+```
+
+- ไม่มี `enabled` / `enabled_mask` = อ่านอย่างเดียว ถ้าจะตั้งค่าใส่อย่างใดอย่างหนึ่ง (รายการช่อง 1–4 หรือ mask 0–15, bit 0 = CH1) และต้องมี `actor`
+- ตอบ `{"t":"ack","id":"c2","ok":true,"enabled_mask":12,"enabled":[3,4],"released":[1]}` (`released` มีเฉพาะตอนตั้งค่า
+  = ช่องที่บอร์ดคืนไฟให้โหลดก่อนปิดใช้งาน) ถ้าล้มเหลว `"ok":false,"error":"..."` พร้อม `enabled_mask` ที่ใช้อยู่จริง
+- error: `INVALID`, `LOCAL_CONTROL` (โหมดปุ่มหน้าตู้), `STATE_UNKNOWN`, `STORAGE` (flash เขียนไม่ได้: ไม่เปลี่ยน), `I2C`, `BUSY`, `TIMEOUT`
+- ไม่นับใน rate limit ของ `relay` มีผลทันที เก็บใน flash และบันทึก event `CHANNELS` (และ `REMOTE_CMD` `request_id` 0 พร้อม `actor`)
+- คำสั่ง `relay` ที่มีช่องปิดใช้งานถูกปฏิเสธด้วย `CHANNEL_DISABLED`; ใน status: `channels.enabled_mask`, `acq.ac[n].state` = `DISABLED`
+- การเปลี่ยนนี้ (และค่าตั้งอื่นที่ไม่ใช่ remote link) ไม่ตัดการเชื่อมต่อ remote link อีกแล้ว
 
 ### 7.2 `get` ขอข้อมูล
 
@@ -510,6 +530,7 @@ send({"t": "relay", "id": "narit-000123", "action": "POWER_CYCLE", "channels": [
 | 0.12.2 | `storage.layout` = 2, `storage.surge`; ครั้งแรกที่บูตบอร์ดที่มีข้อมูลรุ่นเก่า `storage.state` อาจเป็น `MIGRATING` ไม่กี่วินาที |
 | 0.12.4 | แก้ bug watchdog reset ปลอม (บอร์ด reset เองทุกไม่กี่ชั่วโมงเมื่อไม่มี jumper DIS_WDT); event `WATCHDOG`; `sys.watchdog.prev_stop` |
 | 0.12.3 | `storage.hourly_records`; ประวัติรายชั่วโมง ~7.5 ปี; HTTP `GET /api/history?range=24h\|7d\|30d\|90d\|1y\|5y` (9.4) |
+| 0.14.0 | channel enable (7.1b): คำสั่งใหม่ `channels`; event ใหม่ `CHANNELS`; `channels.enabled_mask` / `channels.enabled`, `control.enabled_mask`, `storage.config.ch_enabled` ใน status; ช่องที่ปิดใช้งาน `acq.ac[n].state` = `DISABLED`; `relay` บนช่องนั้นได้ `CHANNEL_DISABLED`; เปลี่ยนค่าตั้งที่ไม่ใช่ remote link ไม่ทำให้หลุดการเชื่อมต่อแล้ว ค่าเริ่มต้นทุกช่องเปิดใช้ = เหมือนเดิม |
 | 0.13.2 | **ขอให้ทีม RPi ทำ:** ส่ง `net` (7.5) หลัง handshake / เมื่อสถานะเปลี่ยน และตอบ `net_query` (6.4) เพื่อให้จอ OLED บอกช่างว่าตู้ออกเน็ตได้ (ถ้ายังไม่ทำ จอขึ้น `NET ?` และบอร์ดไม่ส่ง `net_query`); event ใหม่ `SURGE_CLEAR` (`board_wear_before`, `worst_ppm_before`, `surges_before`, `surge_seq`): ตัวนับ surge ถูกล้างทาง serial ที่บอร์ด (ทำในโรงงาน); `SURGE.kind` ใหม่ `mains_edge`, `meas_fault` (ไม่นับ wear); `surge.mains_edge`, `surge.meas_fault`, `surge.clears`; `amc_diag` เป็นค่าหลัง debounce และมี `amc_diag_raw`, `amc_diag_glitch`, `amc_diag_edges`; กระแส CT ต่ำกว่า 25 mA แสดงเป็น 0 และไม่สะสมพลังงาน (ก่อนหน้านี้ไม่มีโหลดก็นับ ~2.5 W) |
 | 0.13.1 | DHCP ไม่หยุดลองอีกแล้ว: ถ้าไม่ได้ IP ใน 10 s บอร์ดใช้ 192.168.0.223 ชั่วคราวแต่ยังขอ DHCP ต่อ พอ 4G router พร้อม (บูตช้ากว่าบอร์ด หรือหลังไฟดับแล้วกลับ) บอร์ดได้ IP วงของตู้เองโดยไม่ต้องรีเซ็ต ก่อน 0.13.1 ค้างที่ .223 จนรีเซ็ต และคุยกับ Pi ไม่ได้; ไม่มี field เปลี่ยน |
 | 0.13.0 | **เปลี่ยนพฤติกรรม:** จำสถานะรีเลย์ข้ามไฟดับ (8.3) ไม่ต้องสั่ง `SET_OFF` ซ้ำหลังไฟกลับ; `SET_OFF` ตอนไม่มี 24 V ถูกยอมรับ; event `RULE_C` = power-cycle ถูกจบเพราะไฟ 24 V หาย; event ใหม่ `RELAY_RESTORE`; `control.commanded`, `control.retain_note` |

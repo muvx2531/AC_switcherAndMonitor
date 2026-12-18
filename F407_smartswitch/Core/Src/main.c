@@ -927,6 +927,12 @@ void StartDefaultTask(void *argument)
     if (flashInit == W25Q128_OK) FlashDmaTest_Identify();
     else (void) DebugLog_Printf("FLASH DMA init failed %u\r\n", flashInit);
     if (flashInit == W25Q128_OK) (void) Storage_Init();
+    /* Channel enable mask (0.14.0) before Acquisition and the network: no config = all enabled. */
+    {
+      StConfig bootCfg;
+      Storage_GetConfig(&bootCfg);
+      Control_LoadEnabled(bootCfg.ch_enabled);
+    }
     /* Surge counters and events from flash chip 2, before the storage task and the Acquisition run. */
     Surge_Restore();
     if (!Storage_Start())

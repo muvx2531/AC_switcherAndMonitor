@@ -144,6 +144,12 @@ canvas{width:100%;height:150px;display:block}
     <div class="banner bad" id="relay-na" hidden>Relay control is not available on this firmware (read-only build). Relay commands arrive with the Control service (architecture Phase 2). For bench tests use the serial console.</div>
     <div class="banner info" id="relay-auth">Sign in to send relay commands. Turning a load OFF or power-cycling it asks for your password again.</div>
     <div class="row r4" id="relay-ctl"></div>
+    <div class="card" id="chcard" style="margin-bottom:12px"><h2>Fitted channels</h2>
+      <p class="note" style="margin:0 0 8px">Some boards are built without the relay and the AMC3330 voltage sensor on some outputs. Untick those channels: a disabled channel takes no relay commands, shows no voltage and is left out of power, surge, contact and DIAG checks. Its load stays powered through the normally-closed contact.</p>
+      <div class="btns" id="chboxes"></div>
+      <p class="err" id="cherr"></p>
+      <div class="btns"><button class="pri" id="chsave">Save…</button><span class="sub" id="chstate"></span></div>
+    </div>
     <div class="card"><h2>Recent commands</h2>
       <table><thead><tr><th>ID</th><th>Time</th><th>Channel</th><th>Command</th><th>Source</th><th>Outcome</th></tr></thead><tbody id="outcomes"><tr><td colspan="6" class="sub">No commands yet.</td></tr></tbody></table>
       <p class="note">A command is accepted first and applied afterwards. A browser disconnect does not mean the command failed: check this list.</p>
@@ -236,8 +242,12 @@ function uptime(ms) {
 const useMock = !/^https?:$/.test(location.protocol) || new URLSearchParams(location.search).has("mock");
 const S = { auth: false, csrf: null, data: null, outcomes: [] };
 
+/* 0.14.0: channel enable mask (older firmware has no "channels": all enabled) */
+const chEn = (d, ch) => !d.channels || ((d.channels.enabled_mask >> ch) & 1) === 1;
+const DIS_NOTE = "Disabled (not fitted): no relay control, no measurement. The load stays powered (NC contact).";
 function relayState(d, ch) {
   const r = d.relay, c = d.control, bit = 1 << ch;
+  if (!chEn(d, ch)) return ["DISABLED", "neutral", DIS_NOTE];
   if (!r.ok || (c && c.available && !c.state_known)) return ["UNKNOWN", "bad", "Expander read failed — state not confirmed"];
   if (r.config & bit) return ["LOAD ON", "ok", "Pin is input (expander default) — coil off"];
   if (r.output & bit) {
@@ -253,6 +263,7 @@ function renderStatus(d) {
     const ct = d.acq && d.acq.pq ? d.acq.pq.contact[ch] : null;
     const cb = ct === "OK" ? badge("contact OK", "ok") : ct === "NO_VOLTAGE" ? badge("no voltage", "bad") : ct === "STUCK_ON" ? badge("contact stuck", "bad") : "";
     const v = d.acq && d.acq.ac[ch].state === "VALID" ? ` · ${(d.acq.ac[ch].v_x10 / 10).toFixed(0)} V` : "";
+    if (!chEn(d, ch)) return `<div class="card" style="opacity:.5"><div class="ch">CH${ch + 1}</div><div class="big">${badge(m, c)}</div><p class="note">${t}</p></div>`;
     return `<div class="card"><div class="ch">CH${ch + 1}${v}</div><div class="big">${badge(m, c)} ${cb}</div><p class="note">${t}</p></div>`; }).join("");
   $("power").innerHTML = kv([["Vin_Detect (PB3)", lvl(d.power.vin_detect)], ["eFuse_iLim (PB9)", lvl(d.power.efuse_ilim)],
     ["Batt CHRG (PE13)", lvl(d.power.chrg)], ["Batt FAULT (PE11)", lvl(d.power.fault)],
@@ -262,7 +273,7 @@ function renderStatus(d) {
   $("battery").innerHTML = kv([["ADC raw (IN13)", vb.ok ? vb.raw : badge("n/a", "bad")],
     ["Estimated", vb.ok ? (vb.mv_est / 1000).toFixed(2) + " V" : "—"], ["Pack", "LiFePO4 2S"]]);
   $("vbat-bar").style.width = vb.ok ? Math.max(0, Math.min(100, (vb.mv_est - 5600) / 17)) + "%" : "0";
-  const st = x => badge(x, x === "VALID" ? "ok" : x === "NOT_FITTED" || x === "NO_DATA" ? "neutral" : "bad");
+  const st = x => badge(x, x === "VALID" ? "ok" : x === "NOT_FITTED" || x === "NO_DATA" || x === "DISABLED" ? "neutral" : "bad");
   const q = d.acq;
   if (q) {
     $("acq").innerHTML = kv([
@@ -327,6 +338,7 @@ function renderRelayCtl() {
   $("relay-auth").hidden = S.auth || !avail;
   $("relay-ctl").innerHTML = [0, 1, 2, 3].map(ch => {
     const [m, c, t] = relayState(d, ch), cyc = d.control && d.control.cycle_remaining_s ? d.control.cycle_remaining_s[ch] : 0;
+    if (!chEn(d, ch)) return `<div class="card" style="opacity:.5"><div class="ch">CH${ch + 1}</div><div class="big">${badge(m, c)}</div><p class="note">${t}</p></div>`;
     return `<div class="card"><div class="ch">CH${ch + 1}</div><div class="big">${badge(m, c)}</div>
       <p class="note">${cyc ? "Power-cycle: " + cyc + " s left" : t}</p>
       <div class="btns"><button data-a="SET_ON" data-ch="${ch}" ${can ? "" : "disabled"}>On</button>
@@ -336,6 +348,44 @@ function renderRelayCtl() {
     (d.control && !coil ? `<p class="note" style="grid-column:1/-1">No 24 V coil supply: all loads are on. An OFF command is kept and acts when 24 V returns; power-cycle is rejected.</p>` : "") +
     (lock ? `<p class="err" style="grid-column:1/-1">Someone is using the buttons on the board (control mode). Web commands are refused until they leave it (10 s after the last button press).</p>` : "");
 }
+
+/* Fitted channels card (0.14.0). The ticks follow the board until the user changes one. */
+const CH = { dirty: false };
+function renderChannels() {
+  const d = S.data; if (!d) return;
+  $("chcard").hidden = !d.channels;
+  if (!d.channels) return;
+  const em = d.channels.enabled_mask, lock = !!(d.control && d.control.local_lock);
+  if (!CH.dirty || !$("chboxes").children.length)
+    $("chboxes").innerHTML = [0, 1, 2, 3].map(ch => `<label><input type="checkbox" data-ch="${ch}" ${(em >> ch) & 1 ? "checked" : ""}> CH${ch + 1}</label>`).join(" ");
+  $("chsave").disabled = !S.auth || lock;
+  $("chstate").textContent = !S.auth ? "Sign in to change" : lock ? "Button control mode active on the board" : `Enabled now: ${chs(em)}`;
+}
+$("chboxes").onchange = () => { CH.dirty = true; $("cherr").textContent = ""; };
+$("chsave").onclick = () => {
+  const d = S.data; if (!d || !d.channels) return;
+  const old = d.channels.enabled_mask;
+  let mask = 0;
+  $("chboxes").querySelectorAll("input[data-ch]").forEach(i => { if (i.checked) mask |= 1 << +i.dataset.ch; });
+  if (mask === old) { $("cherr").textContent = "No change"; return; }
+  const off = [0, 1, 2, 3].filter(ch => (old & ~mask) >> ch & 1), on = [0, 1, 2, 3].filter(ch => (mask & ~old) >> ch & 1);
+  const body = (off.length ? `<p><b>Disable ${off.map(c => "CH" + (c + 1)).join(", ")}</b></p><p class="sub">This channel can no longer cut power and stays powered (NC relay). No measurement: no voltage, no power reference, no surge, contact or DIAG checks. If it is OFF now, its load is switched back ON first.</p>` : "") +
+    (on.length ? `<p><b>Enable ${on.map(c => "CH" + (c + 1)).join(", ")}</b></p><p class="sub">If the relay or the AMC3330 is not fitted on this board, the readings will be fake (floating input) and relay commands will do nothing.</p>` : "") +
+    `<p class="sub">Enter your password to confirm.</p>`;
+  openModal("Change fitted channels", body, "Save", true, async pw => {
+    try {
+      const j = await api("POST", "/api/channels", { enabled_mask: mask, password: pw });
+      CH.dirty = false; d.channels.enabled_mask = j.enabled_mask;
+      $("cherr").textContent = ""; renderChannels();
+      $("chstate").textContent = `Saved: ${chs(j.enabled_mask)} enabled` + (j.released_mask ? `, load switched back ON on ${chs(j.released_mask)}` : "");
+    } catch (e) {
+      if (e.status === 403) return "Wrong password";
+      if (e.status === 401) return "Session expired. Sign in again.";
+      if (e.status === 429) return "Too many attempts. Wait 30 s and try again.";
+      return "Rejected: " + ((e.body && (e.body.reason || e.body.error)) || e.message);
+    }
+  });
+};
 
 function renderOutcomes() {
   if (!S.outcomes.length) return;
@@ -369,7 +419,7 @@ async function api(method, path, body) {
   return j;
 }
 
-function setAuth(on, csrf) { S.auth = on; S.csrf = csrf || null; $("authbtn").textContent = on ? "Sign out" : "Sign in"; if (on) notice(""); renderRelayCtl(); }
+function setAuth(on, csrf) { S.auth = on; S.csrf = csrf || null; $("authbtn").textContent = on ? "Sign out" : "Sign in"; if (on) notice(""); renderRelayCtl(); renderChannels(); }
 function notice(t) { const n = $("notice"); n.textContent = t; n.hidden = !t; }
 $("notice").onclick = () => notice("");
 /* Sessions live in the board's RAM: after any restart (firmware install, roll back, power,
@@ -574,7 +624,7 @@ document.querySelector("nav").onclick = e => {
   try { history.replaceState(null, "", "#" + view); } catch (err) { }
 };
 
-const M = { t0: Date.now(), output: 0x02, cycles: [0, 0, 0, 0], outcomes: {}, nextId: 101,
+const M = { t0: Date.now(), output: 0x02, cycles: [0, 0, 0, 0], outcomes: {}, nextId: 101, enabled: 0x0F,
   remote: { enabled: 1, key_set: true, ip_first: 10, ip_last: 20, port: 9001, fixed_ip: "", interval_s: 1, min_gap_s: 5, max_per_min: 10 },
   fw: { running: { version: "0.6.0", build: "mock", dev: false, confirmed: true }, bootloader: true,
         boot: { state: "IDLE", last_result: "COMMITTED", last_version: "0.6.0", trial_boots: 0, trial_max: 3 },
@@ -587,11 +637,12 @@ function mockStatus() {
     fw: { build: "mock-0.5", uptime_ms: 8500 + t },
     net: { link: true, mode: "dhcp", ip: "192.168.1.10", mask: "255.255.255.0", gw: "192.168.1.1", mac: "06:3A:1F:52:9C:04", phy_id: "0007:C131" },
     relay: { ok: true, err: 0, output: M.output, input: 0xF0 | M.output, config: 0xF0 },
-    control: { available: true, state_known: true, coil_supply: on24, cycle_remaining_s: M.cycles.map(c => c ? Math.ceil((c - Date.now()) / 1000) : 0) },
+    control: { available: true, state_known: true, coil_supply: on24, cycle_remaining_s: M.cycles.map(c => c ? Math.ceil((c - Date.now()) / 1000) : 0), enabled_mask: M.enabled },
+    channels: { enabled_mask: M.enabled, enabled: [0, 1, 2, 3].map(ch => !!((M.enabled >> ch) & 1)) },
     power: { vin_detect: on24 ? 1 : 0, efuse_ilim: on24 ? 1 : 0, chrg: 1, fault: 1, mode: on24 ? "MAINS" : "BACKUP", mode_age_s: 5, eth_rail: on24, amc_rail: on24, transitions: 0, eth_resume_fail: 0, reason: "boot" },
     vbat: { ok: true, state: "VALID", raw: 3207 + (t / 1000 % 3 | 0), mv_est: 6553, age_ms: 400 },
     acq: { running: true, restarts: 0, missed: 0, cycles: t / 20 | 0, cal: 0, ct: { state: "VALID", ma: 420 + (t / 1000 % 5 | 0) * 10, dc_raw: 2047 },
-           ac: [0, 1, 2, 3].map(ch => (M.output >> ch) & 1 && on24 ? { state: "VALID", v_x10: 31, rms_raw: 21 } : { state: "VALID", v_x10: 2296 + ch, rms_raw: 1566 }),
+           ac: [0, 1, 2, 3].map(ch => !((M.enabled >> ch) & 1) ? { state: "DISABLED", v_x10: null, rms_raw: null } : (M.output >> ch) & 1 && on24 ? { state: "VALID", v_x10: 31, rms_raw: 21 } : { state: "VALID", v_x10: 2296 + ch, rms_raw: 1566 }),
            pq: { freq_mhz: 49987 + (t / 1000 % 7 | 0), synced: true, ref_line: 0, v_thd_x10: 21, v_crest_x100: 140, v_h_x10: Array.from({ length: 24 }, (_, i) => [2, 15, 3, 9, 2, 6, 1, 4, 1, 3, 1, 2][i] || 1),
              i_thd_x10: 384, i_crest_x100: 192, i_h_x10: Array.from({ length: 24 }, (_, i) => [3, 310, 4, 180, 3, 90, 2, 50, 2, 30][i] || 5),
              p_dw: 1032, s_dva: 1290, q_dvar: 210, pf_x1000: 800, dpf_x1000: 980, energy_mwh: 12345 + t / 100 | 0,
@@ -640,6 +691,7 @@ async function mockApi(method, path, b) {
   if (path === "/api/relay") {
     if (b.password !== undefined && !pwOk(b.password)) fail(403, "bad password");
     const st = mockStatus(), ch = Math.log2(b.channel_mask);
+    if (b.channel_mask & ~M.enabled) fail(409, "rejected", "CHANNEL_DISABLED");
     if (b.type === "POWER_CYCLE" && !st.control.coil_supply) fail(409, "rejected", "NO_COIL_SUPPLY");
     const id = M.nextId++; M.outcomes[id] = { state: "PENDING", at: Date.now() + 600 };
     for (const o of Object.values(M.outcomes)) if (o.ch === ch && o.state === "PENDING" && o !== M.outcomes[id]) o.state = "SUPERSEDED";
@@ -650,6 +702,11 @@ async function mockApi(method, path, b) {
       if (b.type === "POWER_CYCLE") { M.output |= b.channel_mask; M.cycles[ch] = Date.now() + b.duration_s * 1000; }
       M.outcomes[id].state = "APPLIED"; }, 600);
     return { request_id: id };
+  }
+  if (path === "/api/channels") {
+    if (!pwOk(b.password)) fail(403, "bad password");
+    const rel = M.output & M.enabled & ~b.enabled_mask; M.output &= ~rel; M.enabled = b.enabled_mask;
+    return { enabled_mask: M.enabled, released_mask: rel };
   }
   if (path.startsWith("/api/relay/outcome")) return { state: M.outcomes[+path.split("=")[1]].state };
   if (path === "/api/network") { if (!pwOk(b.password)) fail(403, "bad password"); return {}; }
@@ -756,10 +813,11 @@ function waveChart(c, wv) {
 }
 const EV_NAMES = { 1: "Boot", 2: "Relay command", 3: "24 V lost: power-cycle ended", 4: "24 V supply", 5: "Supply mode", 6: "Power quality event",
   7: "Relay contact", 8: "CT direction", 9: "Config changed", 10: "Storage formatted", 11: "Firmware", 12: "Remote command",
-  13: "Remote link", 14: "Surge", 15: "MOV wear", 16: "Watchdog reset", 17: "Relay state restored", 18: "Surge counters cleared" };
+  13: "Remote link", 14: "Surge", 15: "MOV wear", 16: "Watchdog reset", 17: "Relay state restored", 18: "Surge counters cleared",
+  19: "Channels enabled" };
 const SG_KINDS = ["surge", "switching", "common mode?", "self-test", "collapsed", "mains on/off", "measurement fault"], SG_ORIGINS = ["from mains", "load side", "origin unknown"];
 const RESET_NAMES = ["unknown", "low power", "WWDG", "IWDG", "software", "power on", "brown-out", "pin / watchdog"];
-const CMD_NAMES = ["SET_ON", "SET_OFF", "POWER_CYCLE", "CANCEL_CYCLE"], SRC_NAMES = ["web", "serial", "local", "system"];
+const CMD_NAMES = ["SET_ON", "SET_OFF", "POWER_CYCLE", "CANCEL_CYCLE"], SRC_NAMES = ["web", "serial", "local", "system", "remote"];
 const MODE_NAMES = ["MAINS", "BACKUP", "LOW_POWER"], PQ_NAMES = ["", "sag", "swell", "interruption"], CT_NAMES = ["unknown", "OK", "no voltage", "stuck on"];
 const chs = m => [0, 1, 2, 3].filter(c => m & (1 << c)).map(c => "CH" + (c + 1)).join("+") || "none";
 function evText(e) {
@@ -780,6 +838,8 @@ function evText(e) {
         `${(top / 10).toFixed(0)} V, t_over ${e.c >>> 16} µs, t_clip ${e.c & 0xffff} µs`; }
     case 16: return `previous run: ${["defaultTask", "control", "acq", "power", "storage"][e.a] || "no task (boot timeout)"} heartbeat ${e.b} ms old at uptime ${e.c} s`;
     case 18: return `cleared on the serial port: was ${["OK", "WARN", "REPLACE BOARD"][e.a] || e.a}, worst ${(e.b / 1e4).toFixed(1)} %, ${e.c} surges`;
+    case 19: return (e.a === e.b ? `disabled ${chs(~e.b & 15)} kept released` : `${chs(e.a)} -> ${chs(e.b)} from ${SRC_NAMES[e.c & 255] || "?"}`) +
+      ((e.c >> 8) & 15 ? `, load switched back ON on ${chs((e.c >> 8) & 15)}` : "");
     case 15: return `board MOV wear ${["OK", "WARN", "REPLACE BOARD"][e.a] || e.a}, worst ${(e.b / 1e4).toFixed(1)} %`;
     default: return `a=${e.a} b=${e.b} c=${e.c}`;
   }
@@ -964,7 +1024,7 @@ async function tick() {
       else notice("The board restarted.");
     }
     if (d.fw) S.lastUp = d.fw.uptime_ms;
-    S.data = d; renderStatus(d); renderRelayCtl(); renderRemote(d); livePoint(d); refreshQuality(d); refreshEvents(d);
+    S.data = d; renderStatus(d); renderRelayCtl(); renderChannels(); renderRemote(d); livePoint(d); refreshQuality(d); refreshEvents(d);
     if (view === "firmware") { try { renderFw(await api("GET", "/api/fw/status")); } catch (e) { } if (Date.now() % 10000 < 1100) renderFwHistory(); }
     failures = 0; document.body.classList.remove("stale"); setConn(useMock ? "Mock data · password: demo" : "Live", useMock ? "warn" : "ok");
   } catch (e) { if (++failures >= 2) { document.body.classList.add("stale"); setConn("Disconnected", "bad"); } }

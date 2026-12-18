@@ -50,6 +50,8 @@ typedef enum {
                             b: pins found as inputs, c: 1 = BKP9R valid */
   ST_EV_SURGE_CLEAR,     /* serial CLRSURGE (0.13.2): a: board wear before, b: worst MOV wear ppm before,
                             c: surges counted before, d: surge seq at the clear */
+  ST_EV_CHANNELS,        /* channel enable mask changed (0.14.0): a: old mask, b: new mask,
+                            c: source (CtrlSource) | released mask << 8 (coils released by the change) */
 } StEventType;
 
 typedef struct {
@@ -78,6 +80,8 @@ typedef struct {
 typedef struct {
   uint32_t seq;          /* config generation, set by Storage */
   uint8_t amc_fitted;    /* 0xFF = follow build default (ACQ_AMC_FITTED) */
+  uint8_t ch_enabled;    /* 0.14.0: bit0..3 = CH1..4 enabled (default 0x0F). Changed only through
+                            Storage_SetChannelMask; Storage_SetConfig keeps the stored value. */
   int16_t ct_phase_cdeg; /* CT phase lead, 0.01 degree */
   StRemoteConfig remote;
 } StConfig;
@@ -119,6 +123,11 @@ void Storage_SaveMinute(const HistEntry *e);
 void Storage_SaveHour(uint32_t rtc_s, const HistEntry *e);
 void Storage_CheckpointEnergy(uint64_t energy_uwh);
 bool Storage_SetConfig(const StConfig *cfg);
+/* Control task only (Control_SetEnabled): store a new channel enable mask, keeping the rest of
+ * the config. Non-blocking; false if storage is not writable or the queue is full. */
+bool Storage_SetChannelMask(uint8_t enabled);
+/* True when a config write would be accepted (READY or MIGRATING). */
+bool Storage_ConfigWritable(void);
 /* Erase the Storage partitions of chip 1 and format (serial STFORMAT only). */
 void Storage_RequestFormat(void);
 

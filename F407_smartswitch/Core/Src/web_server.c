@@ -125,7 +125,7 @@ static void buildStatus(void)
   static const char *const eff[] = {"ON", "OFF", "UNKNOWN"};
   put("\"control\":{\"available\":%s,\"state_known\":%s,\"coil_supply\":%s,\"cycle_remaining_s\":[%u,%u,%u,%u],"
       "\"effective\":[\"%s\",\"%s\",\"%s\",\"%s\"],\"commanded\":[\"%s\",\"%s\",\"%s\",\"%s\"],\"retained_off\":%u,"
-      "\"retain_note\":\"%s\",\"glitches\":%lu,\"supply_releases\":%lu,\"boot_note\":\"%s\",\"local_lock\":%s},",
+      "\"retain_note\":\"%s\",\"glitches\":%lu,\"supply_releases\":%lu,\"boot_note\":\"%s\",\"local_lock\":%s,\"enabled_mask\":%u},",
       c.available ? "true" : "false", c.state_known ? "true" : "false", c.coil_supply ? "true" : "false",
       c.cycle_remaining_s[0], c.cycle_remaining_s[1], c.cycle_remaining_s[2], c.cycle_remaining_s[3],
       eff[c.effective[0]], eff[c.effective[1]], eff[c.effective[2]], eff[c.effective[3]],
@@ -135,7 +135,13 @@ static void buildStatus(void)
       !c.state_known ? "UNKNOWN" : (c.commanded_off & 8U) ? "OFF" : "ON",
       (unsigned)c.retained_off, c.retain_note ? c.retain_note : "",
       (unsigned long)c.glitch_count, (unsigned long)c.supply_releases, c.boot_note ? c.boot_note : "",
-      c.local_lock ? "true" : "false");
+      c.local_lock ? "true" : "false", (unsigned)Control_EnabledMask());
+  {
+    /* 0.14.0: channels fitted on this board (stored config, applied at once by Control) */
+    uint8_t em = Control_EnabledMask();
+    put("\"channels\":{\"enabled_mask\":%u,\"enabled\":[%s,%s,%s,%s]},", (unsigned)em,
+        (em & 1U) ? "true" : "false", (em & 2U) ? "true" : "false", (em & 4U) ? "true" : "false", (em & 8U) ? "true" : "false");
+  }
 
   PowerSnapshot ps;
   Power_GetSnapshot(&ps);
@@ -169,8 +175,8 @@ static void buildStatus(void)
   for (unsigned int i = 0; i < ACQ_AC_CHANNELS; i++) {
     if (a.ac_v[i].validity == ACQ_VALID)
       put("%s{\"state\":\"VALID\",\"v_x10\":%ld,\"rms_raw\":%u}", i ? "," : "", (long)a.ac_v[i].value, a.ac_v[i].raw);
-    else if (a.ac_v[i].validity == ACQ_NOT_FITTED)
-      put("%s{\"state\":\"NOT_FITTED\",\"v_x10\":null,\"rms_raw\":null}", i ? "," : "");
+    else if (a.ac_v[i].validity == ACQ_NOT_FITTED || a.ac_v[i].validity == ACQ_DISABLED)
+      put("%s{\"state\":\"%s\",\"v_x10\":null,\"rms_raw\":null}", i ? "," : "", Acquisition_ValidityName(a.ac_v[i].validity));
     else  /* rms_raw: diagnostic counts of (P-N), shown even when the value is not trusted */
       put("%s{\"state\":\"%s\",\"v_x10\":null,\"rms_raw\":%u}", i ? "," : "",
           Acquisition_ValidityName(a.ac_v[i].validity), a.ac_v[i].raw);
@@ -230,14 +236,14 @@ static void buildStatus(void)
   Storage_GetStatus(&st);
   Storage_GetConfig(&sc);
   put("\"storage\":{\"state\":\"%s\",\"layout\":%lu,\"event_seq\":%lu,\"history_records\":%lu,\"energy_saved_mwh\":%lu,"
-      "\"hourly_records\":%lu,\"dropped\":%lu,\"write_errors\":%lu,\"config\":{\"seq\":%lu,\"amc\":%d,\"ct_phase_cdeg\":%d},"
+      "\"hourly_records\":%lu,\"dropped\":%lu,\"write_errors\":%lu,\"config\":{\"seq\":%lu,\"amc\":%d,\"ct_phase_cdeg\":%d,\"ch_enabled\":%u},"
       "\"amc_active\":%s,\"rtc_s\":%lu,\"rtc_kept\":%s,"
       "\"surge\":{\"state\":\"%s\",\"event_seq\":%lu,\"checkpoint_seq\":%lu,\"write_errors\":%lu}},",
       Storage_StateName(st.state), (unsigned long)st.layout, (unsigned long)st.event_seq, (unsigned long)st.history_records,
       (unsigned long)(st.energy_uwh_saved / 1000U), (unsigned long)st.hourly_records, (unsigned long)st.dropped,
       (unsigned long)st.write_errors,
 
-      (unsigned long)sc.seq, sc.amc_fitted == 0xFFU ? -1 : (int)sc.amc_fitted, (int)sc.ct_phase_cdeg,
+      (unsigned long)sc.seq, sc.amc_fitted == 0xFFU ? -1 : (int)sc.amc_fitted, (int)sc.ct_phase_cdeg, (unsigned)sc.ch_enabled,
       Acquisition_AmcFitted() ? "true" : "false", (unsigned long)Boot_RtcSeconds(), Boot_RtcKept() ? "true" : "false",
       Storage_StateName(st.surge_state), (unsigned long)st.surge_seq, (unsigned long)st.surge_ck_seq,
       (unsigned long)st.surge_write_errors);
@@ -418,6 +424,33 @@ static error_t handleRelay(HttpConnection *connection, const char *body)
   if (s == CTRL_SUBMIT_REJECTED_INVALID) code = 400;
   else if (s == CTRL_SUBMIT_BUSY || s == CTRL_SUBMIT_NOT_READY) code = 503;
   (void)snprintf(reply, sizeof(reply), "{\"error\":\"rejected\",\"reason\":\"%s\"}", Control_SubmitResultName(s));
+  return sendJsonStatus(connection, code, reply);
+}
+
+/* POST /api/channels {token, password, enabled_mask} (0.14.0): channel enable mask, bit0 = CH1.
+ * Same password check as SET_OFF. Waits for Control: disabled channels get their coil released
+ * first, then the mask is stored and logged. 200 {"enabled_mask":N,"released_mask":R}. */
+static error_t handleChannels(HttpConnection *connection, const char *body)
+{
+  char pw[32], reply[96];
+  uint32_t mask = 0;
+  if (!jsonUint(body, "enabled_mask", &mask) || mask > CONTROL_ALL_CHANNELS)
+    return sendJsonStatus(connection, 400, "{\"error\":\"invalid\",\"reason\":\"INVALID\"}");
+  if (!jsonString(body, "password", pw, sizeof(pw))) return sendJsonStatus(connection, 403, "{\"error\":\"password required\"}");
+  WebAuthResult a = WebAuth_CheckPassword(pw);
+  memset(pw, 0, sizeof(pw));
+  if (a == AUTH_LOCKED) return sendJsonStatus(connection, 429, "{\"error\":\"too many attempts\"}");
+  if (a != AUTH_OK) return sendJsonStatus(connection, 403, "{\"error\":\"bad password\"}");
+  uint8_t rel = 0U;
+  const char *reason = Control_SetEnabled((uint8_t)mask, SRC_WEB, &rel);
+  if (reason == NULL) {
+    (void)snprintf(reply, sizeof(reply), "{\"enabled_mask\":%u,\"released_mask\":%u}", (unsigned)Control_EnabledMask(), (unsigned)rel);
+    return sendJsonStatus(connection, 200, reply);
+  }
+  uint_t code = 409;
+  if (strcmp(reason, "BUSY") == 0 || strcmp(reason, "NOT_READY") == 0 || strcmp(reason, "STORAGE") == 0 ||
+      strcmp(reason, "TIMEOUT") == 0) code = 503;
+  (void)snprintf(reply, sizeof(reply), "{\"error\":\"rejected\",\"reason\":\"%s\"}", reason);
   return sendJsonStatus(connection, code, reply);
 }
 
@@ -832,7 +865,7 @@ static error_t requestCallback(HttpConnection *connection, const char_t *uri)
   if (get && strcmp(uri, "/api/relay/outcome") == 0) return handleOutcome(connection);
   if (post && (strcmp(uri, "/api/login") == 0 || strcmp(uri, "/api/logout") == 0 || strcmp(uri, "/api/relay") == 0 ||
                strcmp(uri, "/api/fw/apply") == 0 || strcmp(uri, "/api/fw/rollback") == 0 ||
-               strcmp(uri, "/api/session") == 0 || strcmp(uri, "/api/remote") == 0)) {
+               strcmp(uri, "/api/session") == 0 || strcmp(uri, "/api/remote") == 0 || strcmp(uri, "/api/channels") == 0)) {
     char body[400];
     if (!readBody(connection, body, sizeof(body))) return sendJsonStatus(connection, 400, "{\"error\":\"bad body\"}");
     if (strcmp(uri, "/api/login") == 0) return handleLogin(connection, body);
@@ -845,6 +878,7 @@ static error_t requestCallback(HttpConnection *connection, const char_t *uri)
     if (strcmp(uri, "/api/fw/apply") == 0) return handleFwAction(connection, body, false);
     if (strcmp(uri, "/api/fw/rollback") == 0) return handleFwAction(connection, body, true);
     if (strcmp(uri, "/api/remote") == 0) return handleRemote(connection, body);
+    if (strcmp(uri, "/api/channels") == 0) return handleChannels(connection, body);
     return handleRelay(connection, body);
   }
   /* Network settings and firmware update come in later phases. */

@@ -204,7 +204,8 @@ static void drawRelays(unsigned line)
 {
   for (unsigned ch = 0; ch < CONTROL_CHANNELS; ch++) {
     char t[8];
-    const char *st = !ctl.available || !ctl.state_known ? "?" :
+    const char *st = ctl.available && !(ctl.enabled & (1U << ch)) ? "--" :   /* disabled channel (0.14.0) */
+                     !ctl.available || !ctl.state_known ? "?" :
                      ctl.cycle_remaining_s[ch] ? "CYC" :
                      (ctl.commanded_off & (1U << ch)) && ctl.effective[ch] == EFF_ON ? "OF*" :
                      ctl.effective[ch] == EFF_ON ? "ON" : ctl.effective[ch] == EFF_OFF ? "OFF" : "?";
@@ -388,6 +389,7 @@ static void act(TickType_t now)
     pendingId = id; pendingSince = now; pendingCh = sel; pendingType = r.type;
     (void)snprintf(t, sizeof t, "CH%u -> %s ...", sel + 1U, r.type == CTRL_SET_OFF ? "OFF" : "ON");
   } else if (res == CTRL_SUBMIT_REJECTED_NO_COIL_SUPPLY) (void)snprintf(t, sizeof t, "Refused: no 24V");
+  else if (res == CTRL_SUBMIT_REJECTED_CHANNEL_DISABLED) (void)snprintf(t, sizeof t, "CH%u disabled", sel + 1U);
   else if (res == CTRL_SUBMIT_REJECTED_STATE_UNKNOWN) (void)snprintf(t, sizeof t, "Refused: state unknown");
   else (void)snprintf(t, sizeof t, "Refused: %s", Control_SubmitResultName(res));
   setMsg(now, t);
@@ -447,7 +449,7 @@ static void drawRelaysSel(unsigned line, int selected)
 {
   for (unsigned ch = 0; ch < CONTROL_CHANNELS; ch++) {
     char t[8];
-    const char *st = !ctl.state_known ? "?" : ctl.cycle_remaining_s[ch] ? "CYC" :
+    const char *st = ctl.available && !(ctl.enabled & (1U << ch)) ? "--" : !ctl.state_known ? "?" : ctl.cycle_remaining_s[ch] ? "CYC" :
                      (ctl.commanded_off & (1U << ch)) && ctl.effective[ch] == EFF_ON ? "OF*" :
                      ctl.effective[ch] == EFF_ON ? "ON" : ctl.effective[ch] == EFF_OFF ? "OFF" : "?";
     (void)snprintf(t, sizeof t, "%u:%s", ch + 1U, st);
