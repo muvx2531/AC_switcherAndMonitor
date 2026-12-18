@@ -5,6 +5,7 @@
 #include "pq_history.h"
 #include "storage.h"
 #include "surge.h"
+#include "control.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -543,6 +544,8 @@ static void surgeService(void)
   uint8_t en = 0U;
   if (amcFitted && railOn && now - railOnSince >= pdMS_TO_TICKS(RAIL_SETTLE_MS))
     for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) if (readDiag(ch)) en |= (uint8_t)(1U << ch);
+  uint8_t enabled = Control_EnabledMask();
+  en &= enabled;                           /* 0.14.0: disabled channels are never watched */
   surgeEnMask = en;
   float fastHz = windowFs * (float)ACQ_DECIM;
   /* A CT-only spike is held 300 ms and dropped if the supply dipped from 1 s before it to then:
@@ -554,6 +557,11 @@ static void surgeService(void)
   while (surgeQTail != surgeQHead) {
     SurgeRaw r = surgeQ[surgeQTail % SURGE_Q];
     surgeQTail++;
+    /* a line disabled after the interrupt recorded it: drop its part (0.14.0) */
+    if (!(r.flags & SURGE_RAW_CT_ONLY)) {
+      r.mask_first &= enabled; r.mask_all &= enabled;
+      if (r.mask_all == 0U) continue;
+    }
     /* a CT spike right after a relay write is switching, whatever the supply did */
     if ((r.flags & SURGE_RAW_CT_ONLY) && !Surge_InSwitchWindow(nowMs - 10U)) {
       if (!ctPendHas) { ctPend = r; ctPendMs = nowMs; ctPendHas = true; }
@@ -593,13 +601,18 @@ static void finishWindow(uint32_t nextIdx)
   if (railOn && !railWasOn) railOnSince = now;
   railWasOn = railOn;
 
+  uint8_t enabled = Control_EnabledMask();
   for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) {
     AcqSignal *a = &s.ac_v[ch];
     float rms = rmsCounts(win.sum[ch], win.sumsq[ch], n);
     s.diag[ch] = readDiag(ch) ? 1U : 0U;
     a->raw = (uint16_t)(rms + 0.5f);
     a->value = (int32_t)(rms * AC_SCALE_X10 + 0.5f);
-    if (!amcFitted) a->validity = ACQ_NOT_FITTED;
+    if (!(enabled & (1U << ch))) {
+      /* 0.14.0: the ADC still scans this channel, its data is ignored (relay/AMC3330 not fitted) */
+      a->validity = ACQ_DISABLED; a->value = 0; a->raw = 0U; s.diag[ch] = 1U;
+    }
+    else if (!amcFitted) a->validity = ACQ_NOT_FITTED;
     else if (!railOn) a->validity = ACQ_RAIL_OFF;
     else if (now - railOnSince < pdMS_TO_TICKS(RAIL_SETTLE_MS)) a->validity = ACQ_NO_DATA;
     else if (!s.diag[ch] || win.sum[ch] / (int32_t)n < FAILSAFE_COUNTS) a->validity = ACQ_DIAG_FAIL;
@@ -658,7 +671,7 @@ static void finishWindow(uint32_t nextIdx)
   for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) {
     pqNext.line_valid[ch] = lineDv[ch] >= 0;
     pqNext.dc_v[ch] = (float)win.sum[ch] / (float)n;
-    if (ref < 0 && lineDv[ch] > 500) ref = (int)ch;      /* first VALID line above 50 V */
+    if (ref < 0 && lineDv[ch] > 500) ref = (int)ch;      /* first VALID (so enabled) line above 50 V */
   }
   pqNext.ref_line = ref;
   pqNext.dc_i = (float)win.ctSum / (float)n;
@@ -799,7 +812,7 @@ bool Acquisition_Start(void)
   ctPhaseDeg = (float)cfg.ct_phase_cdeg / 100.0f;
   if (cfg.ct_phase_cdeg == 0) ctPhaseDeg = ACQ_CT_PHASE_DEG;
   for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++)
-    snap.ac_v[ch].validity = amcFitted ? ACQ_NO_DATA : ACQ_NOT_FITTED;
+    snap.ac_v[ch].validity = !(Control_EnabledMask() & (1U << ch)) ? ACQ_DISABLED : amcFitted ? ACQ_NO_DATA : ACQ_NOT_FITTED;
   /* Below Control (AboveNormal), above the default task and HTTP connections. */
   task = xTaskCreateStatic(acquisitionTask, "acq", sizeof(stack) / sizeof(stack[0]), NULL,
       osPriorityNormal1, stack, &tcb);
@@ -810,7 +823,7 @@ bool Acquisition_Start(void)
 
 static void age(AcqSignal *s, TickType_t at, TickType_t now)
 {
-  if (s->validity == ACQ_NO_DATA || s->validity == ACQ_NOT_FITTED) { s->age_ms = 0U; return; }
+  if (s->validity == ACQ_NO_DATA || s->validity == ACQ_NOT_FITTED || s->validity == ACQ_DISABLED) { s->age_ms = 0U; return; }
   s->age_ms = (uint32_t)((now - at) * portTICK_PERIOD_MS);
   if (s->age_ms > STALE_MS) s->validity = ACQ_STALE;
 }
@@ -831,7 +844,7 @@ void Acquisition_GetSnapshot(AcqSnapshot *out)
 
 bool Acquisition_AmcFitted(void) { return amcFitted; }
 
-uint8_t Acquisition_DiagMask(void) { return diagOk; }
+uint8_t Acquisition_DiagMask(void) { return (uint8_t)(diagOk | (~Control_EnabledMask() & 0x0FU)); }
 
 void Acquisition_DiagCounts(uint32_t glitch[ACQ_AC_CHANNELS], uint32_t edges[ACQ_AC_CHANNELS])
 {
@@ -885,6 +898,7 @@ const char *Acquisition_ValidityName(AcqValidity v)
     case ACQ_DIAG_FAIL: return "DIAG_FAIL";
     case ACQ_RAIL_OFF: return "RAIL_OFF";
     case ACQ_NOT_FITTED: return "NOT_FITTED";
+    case ACQ_DISABLED: return "DISABLED";
     default: return "NO_DATA";
   }
 }

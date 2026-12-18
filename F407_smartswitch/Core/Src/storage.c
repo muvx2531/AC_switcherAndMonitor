@@ -63,7 +63,8 @@ typedef struct { uint32_t seq; uint32_t rsv; uint64_t uwh; uint32_t rsv2[3]; uin
 typedef struct { uint32_t magic; uint32_t seq; uint8_t amc; uint8_t rsv; int16_t ctph; uint32_t rsv2[3]; uint32_t crc; } CfgRec; /* 28 B */
 typedef struct { uint32_t magic; uint32_t version; uint32_t rsv[5]; uint32_t crc; } SuperRec;         /* 32 B */
 /* Config v2 (remote link settings). v1 records (CFG_MAGIC) are still read; the next write is v2. */
-typedef struct { uint32_t magic; uint32_t seq; uint8_t amc; uint8_t rsv; int16_t ctph;
+/* dis (0.14.0, was a reserved zero byte): bit0..3 = channel DISABLED, so 0 (every older record) = all enabled. */
+typedef struct { uint32_t magic; uint32_t seq; uint8_t amc; uint8_t dis; int16_t ctph;
                  uint8_t r_en, r_first, r_last, r_gap, r_max, r_int; uint16_t r_port; uint32_t r_fixed;
                  char r_key[68]; uint32_t rsv2[2]; uint32_t crc; } CfgRec2;                      /* 104 B */
 #define CFG2_MAGIC      0x32464353UL      /* "SCF2" */
@@ -164,7 +165,7 @@ static bool ringAppend(Ring *g, const void *data)
 }
 
 /* ---- state ---------------------------------------------------------------- */
-typedef enum { Q_EVENT, Q_MINUTE, Q_ENERGY, Q_CONFIG, Q_FORMAT, Q_SURGE, Q_SURGE_CK, Q_HOUR } QKind;
+typedef enum { Q_EVENT, Q_MINUTE, Q_ENERGY, Q_CONFIG, Q_FORMAT, Q_SURGE, Q_SURGE_CK, Q_HOUR, Q_CHMASK } QKind;
 typedef struct {
   uint8_t kind;
   union {
@@ -173,6 +174,7 @@ typedef struct {
     HistRec hi;
     uint64_t uwh;
     StConfig cfg;
+    uint8_t chmask;
   } u;
 } QItem;
 
@@ -186,7 +188,7 @@ static StaticTask_t tcb;
 static StackType_t stack[512] __attribute__((section(".ccmram")));
 
 static volatile StState state = ST_STATE_INIT;
-static StConfig config = { .seq = 0, .amc_fitted = 0xFF, .ct_phase_cdeg = 0,
+static StConfig config = { .seq = 0, .amc_fitted = 0xFF, .ch_enabled = 0x0F, .ct_phase_cdeg = 0,
   .remote = { .enabled = 1, .ip_first = 10, .ip_last = 20, .min_gap_s = 5, .max_per_min = 10, .interval_s = 1, .port = 9001 } };
 static uint32_t cfgSlotNext = CFG_A;
 static uint64_t restoredUwh, savedUwh;
@@ -227,6 +229,7 @@ static void setDefaults(StConfig *c)
 {
   memset(c, 0, sizeof(*c));
   c->amc_fitted = 0xFFU;
+  c->ch_enabled = 0x0FU;          /* missing or unreadable config: every channel enabled */
   Storage_RemoteDefaults(&c->remote);
 }
 
@@ -238,6 +241,7 @@ static bool readCfg(uint32_t addr, StConfig *out)
   setDefaults(out);
   if (c.magic == CFG2_MAGIC && crc32(&c, offsetof(CfgRec2, crc)) == c.crc) {
     out->seq = c.seq; out->amc_fitted = c.amc; out->ct_phase_cdeg = c.ctph;
+    out->ch_enabled = (uint8_t)(~c.dis & 0x0FU);
     StRemoteConfig *r = &out->remote;
     r->enabled = c.r_en; r->ip_first = c.r_first; r->ip_last = c.r_last; r->min_gap_s = c.r_gap;
     r->max_per_min = c.r_max; r->interval_s = c.r_int; r->port = c.r_port; r->fixed_ip = c.r_fixed;
@@ -263,12 +267,14 @@ static void loadConfig(void)
   if (best) { taskENTER_CRITICAL(); config = *best; taskEXIT_CRITICAL(); }
 }
 
-static bool writeConfig(const StConfig *in)
+/* in: settings to write; chEnabled: channel enable mask (Q_CHMASK changes it, Q_CONFIG keeps it). */
+static bool writeConfig(const StConfig *in, uint8_t chEnabled)
 {
   static CfgRec2 c;
   static StConfig v;
   memset(&c, 0, sizeof(c));
   c.magic = CFG2_MAGIC; c.seq = config.seq + 1U; c.amc = in->amc_fitted; c.ctph = in->ct_phase_cdeg;
+  c.dis = (uint8_t)(~chEnabled & 0x0FU);
   const StRemoteConfig *r = &in->remote;
   c.r_en = r->enabled; c.r_first = r->ip_first; c.r_last = r->ip_last; c.r_gap = r->min_gap_s;
   c.r_max = r->max_per_min; c.r_int = r->interval_s; c.r_port = r->port; c.r_fixed = r->fixed_ip;
@@ -543,7 +549,9 @@ static void handle(QItem *q)
       break;
     }
     case Q_CONFIG:
-      ok = writeConfig(&q->u.cfg); break;
+      ok = writeConfig(&q->u.cfg, config.ch_enabled); break;   /* only Q_CHMASK changes the channel mask */
+    case Q_CHMASK:
+      ok = writeConfig(&config, q->u.chmask); break;            /* storage task is the only writer of config */
     case Q_FORMAT:
       evRing.base = EVENT_BASE; evRing.size = EVENT_SIZE;
       ok = checkFormat(true) == FMT_OK && mountAll();
@@ -633,6 +641,15 @@ bool Storage_SetConfig(const StConfig *cfg)
   QItem q; q.kind = Q_CONFIG; q.u.cfg = *cfg;
   if (queue == NULL || xQueueSend(queue, &q, pdMS_TO_TICKS(100)) != pdTRUE) return false;
   return true;
+}
+
+bool Storage_ConfigWritable(void) { return queue != NULL && readable(); }
+
+bool Storage_SetChannelMask(uint8_t enabled)
+{
+  if (!Storage_ConfigWritable()) return false;
+  QItem q; q.kind = Q_CHMASK; q.u.chmask = (uint8_t)(enabled & 0x0FU);
+  return xQueueSend(queue, &q, 0) == pdTRUE;
 }
 
 void Storage_RequestFormat(void)

@@ -76,6 +76,14 @@ static uint8_t bootFresh, bootRestored;  /* expander pins that were inputs at bo
 static bool bootRetainValid, bootExpanderRead, retainEventPending;
 static const char *retainNote = "not started";
 
+/* Channel enable (0.14.0). Written by the Control task (and once at boot by Control_LoadEnabled),
+ * read by every task and the Acquisition DMA interrupt. */
+static volatile uint8_t enabledMask = CONTROL_ALL_CHANNELS;
+static bool persistPending;               /* new mask not yet queued to Storage */
+static TickType_t enforceLast;
+static volatile uint32_t enableResultId;  /* last CTRL_SET_ENABLE request and the coils it released */
+static volatile uint8_t enableResultReleased;
+
 /* ---- outcomes ----------------------------------------------------------- */
 
 static void outcomeNew(uint32_t id)
@@ -304,10 +312,86 @@ void EXTI3_IRQHandler(void)
 
 /* ---- commands ------------------------------------------------------------ */
 
+/* Channels whose coil must be released before they are disabled: latch HIGH on an output pin,
+ * or a power-cycle / retry still owning the pin. */
+static uint8_t heldMask(uint8_t m)
+{
+  return (uint8_t)(m & (((uint8_t)(latch & (uint8_t)~config)) | activeMask() | restoreRetry | releaseMask));
+}
+
+/* Cancel power-cycles on m and write latch LOW where the coil is energized (I2 (d)/(e)).
+ * *released: pins written LOW. false: the I2C write failed (the retry is left to the caller). */
+static bool releaseChannels(uint8_t m, uint32_t byRequest, uint8_t *released)
+{
+  uint8_t hold = heldMask(m), hi = (uint8_t)(m & latch & (uint8_t)~config);
+  *released = 0U;
+  if (hold == 0U) return true;
+  supersedeCycles(m, byRequest, "CHANNEL_DISABLED");
+  restoreRetry &= (uint8_t)~m;
+  releaseMask &= (uint8_t)~m;
+  if (hi == 0U) return true;
+  if (!writeLatch(hi, 0U)) return false;
+  *released = hi;
+  return true;
+}
+
+static void persistEnabled(void)
+{
+  if (!persistPending) return;
+  if (Storage_SetChannelMask(enabledMask)) persistPending = false;
+}
+
+/* I2 (e): a disabled channel never stays cut. Covers the boot (stored mask loaded after the
+ * expander init, BKP9R restore, resumed power-cycle) and any later surprise. Once a second. */
+static void enforceDisabled(void)
+{
+  uint8_t dis = (uint8_t)(~enabledMask & CONTROL_ALL_CHANNELS);
+  if (dis == 0U || !stateKnown || heldMask(dis) == 0U) return;
+  TickType_t now = xTaskGetTickCount();
+  if (enforceLast != 0U && now - enforceLast < pdMS_TO_TICKS(READBACK_PERIOD_MS)) return;
+  enforceLast = now;
+  uint8_t rel = 0U;
+  bool ok = releaseChannels(dis, 0U, &rel);
+  (void)DebugLog_Printf("CTRL: disabled channels %X held, coil release on %X %s\r\n", dis, rel, ok ? "done" : "FAILED (retry)");
+  if (ok && rel != 0U)
+    Storage_LogEvent(ST_EV_CHANNELS, (int32_t)enabledMask, (int32_t)enabledMask, (int32_t)(SRC_SYSTEM | ((uint32_t)rel << 8)), 0);
+}
+
+static void processEnable(const QueuedRequest *q)
+{
+  const ControlRequest *r = &q->req;
+  uint8_t old = enabledMask, en = (uint8_t)(r->channel_mask & CONTROL_ALL_CHANNELS);
+  uint8_t dis = (uint8_t)(old & (uint8_t)~en), rel = 0U;
+  if (en == old) { outcomeSet(q->id, OUT_APPLIED, NULL); return; }
+  if (!Storage_ConfigWritable()) { outcomeSet(q->id, OUT_REJECTED, "STORAGE"); return; }
+  if (dis != 0U) {
+    if (!stateKnown) (void)readBack();
+    if (!stateKnown) { outcomeSet(q->id, OUT_REJECTED, "STATE_UNKNOWN"); return; }
+    /* I2 (d): release first, then disable. */
+    if (!releaseChannels(dis, q->id, &rel)) {
+      restoreRetry |= (uint8_t)(dis & latch & (uint8_t)~config);   /* the load comes back on as soon as I2C works */
+      outcomeSet(q->id, stateKnown ? OUT_FAILED : OUT_UNKNOWN, "I2C");
+      (void)DebugLog_Printf("CTRL: enable mask %X -> %X refused, coil release on %X failed\r\n", old, en, dis);
+      return;
+    }
+  }
+  enabledMask = en;
+  persistPending = true;
+  persistEnabled();
+  taskENTER_CRITICAL();
+  enableResultId = q->id; enableResultReleased = rel;
+  taskEXIT_CRITICAL();
+  outcomeSet(q->id, OUT_APPLIED, NULL);
+  (void)DebugLog_Printf("CTRL: channel enable mask %X -> %X (src %u), coil released on %X\r\n", old, en, (unsigned)r->source, rel);
+  Storage_LogEvent(ST_EV_CHANNELS, (int32_t)old, (int32_t)en, (int32_t)((uint32_t)r->source | ((uint32_t)rel << 8)), 0);
+}
+
 static void process(const QueuedRequest *q)
 {
   const ControlRequest *r = &q->req;
+  if (r->type == CTRL_SET_ENABLE) { processEnable(q); return; }
   uint8_t m = r->channel_mask & CONTROL_ALL_CHANNELS;
+  if (m & (uint8_t)~enabledMask) { outcomeSet(q->id, OUT_REJECTED, "CHANNEL_DISABLED"); return; }
   if (!stateKnown) (void)readBack();
   if (!stateKnown) { outcomeSet(q->id, OUT_REJECTED, "STATE_UNKNOWN"); return; }
   if (config & m) { outcomeSet(q->id, OUT_REJECTED, "DIRECTION"); return; }
@@ -344,6 +428,8 @@ static void process(const QueuedRequest *q)
       ok = running ? writeLatch(running, 0U) : true;
       break;
     }
+    case CTRL_SET_ENABLE:   /* handled by processEnable */
+      break;
   }
   for (unsigned int ch = 0; ch < CONTROL_CHANNELS; ch++) if (m & (1U << ch)) lastSource[ch] = r->source;
   outcomeSet(q->id, ok ? OUT_APPLIED : (stateKnown ? OUT_FAILED : OUT_UNKNOWN), ok ? NULL : "I2C");
@@ -379,6 +465,7 @@ static void publish(void)
   s.commanded_off = stateKnown ? (uint8_t)(latch & (uint8_t)~config & CONTROL_ALL_CHANNELS) : 0U;
   s.retained_off = retainedSaved == 0xFFU ? 0U : retainedSaved;
   s.retain_note = retainNote;
+  s.enabled = enabledMask;
   s.glitch_count = glitches;
   s.supply_releases = releases;
   s.boot_note = bootNote;
@@ -500,6 +587,8 @@ static void controlTask(void *argument)
     cyclesTick();
     TickType_t now = xTaskGetTickCount();
     if (now - lastReadback >= pdMS_TO_TICKS(stateKnown ? READBACK_PERIOD_MS : UNKNOWN_RETRY_MS)) (void)readBack();
+    enforceDisabled();
+    persistEnabled();
     retainSync();
     postRetainEvent();
     Supervisor_ControlHeartbeat();
@@ -523,10 +612,12 @@ bool Control_Start(void)
 CtrlSubmitResult Control_Submit(const ControlRequest *req, uint32_t *out_request_id)
 {
   if (task == NULL || req == NULL) return CTRL_SUBMIT_NOT_READY;
-  if (__get_IPSR() != 0U || req->type > CTRL_CANCEL_CYCLE) return CTRL_SUBMIT_REJECTED_INVALID;
-  if (req->channel_mask == 0U || (req->channel_mask & ~CONTROL_ALL_CHANNELS) != 0U) return CTRL_SUBMIT_REJECTED_INVALID;
+  if (__get_IPSR() != 0U || req->type > CTRL_SET_ENABLE) return CTRL_SUBMIT_REJECTED_INVALID;
+  bool enable = req->type == CTRL_SET_ENABLE;      /* mask 0 = every channel disabled: allowed */
+  if ((!enable && req->channel_mask == 0U) || (req->channel_mask & ~CONTROL_ALL_CHANNELS) != 0U) return CTRL_SUBMIT_REJECTED_INVALID;
   if ((req->source == SRC_WEB || req->source == SRC_SERIAL || req->source == SRC_REMOTE) && localLockActive())
     return CTRL_SUBMIT_REJECTED_LOCAL_CONTROL;
+  if (!enable && (req->channel_mask & (uint8_t)~enabledMask) != 0U) return CTRL_SUBMIT_REJECTED_CHANNEL_DISABLED;
   QueuedRequest q = { .req = *req, .id = 0U };
   if (req->type == CTRL_POWER_CYCLE) {
     if (q.req.duration_s == 0U) q.req.duration_s = CONTROL_DEFAULT_CYCLE_S;
@@ -534,7 +625,7 @@ CtrlSubmitResult Control_Submit(const ControlRequest *req, uint32_t *out_request
   }
   ControlSnapshot s;
   Control_GetSnapshot(&s);
-  if (!s.state_known) return CTRL_SUBMIT_REJECTED_STATE_UNKNOWN;
+  if (!enable && !s.state_known) return CTRL_SUBMIT_REJECTED_STATE_UNKNOWN;   /* enable: decided in the task */
   if (req->type == CTRL_POWER_CYCLE && !s.coil_supply)
     return CTRL_SUBMIT_REJECTED_NO_COIL_SUPPLY;  /* S5-5; SET_OFF is accepted since 0.13.0 */
   taskENTER_CRITICAL();
@@ -546,6 +637,39 @@ CtrlSubmitResult Control_Submit(const ControlRequest *req, uint32_t *out_request
   (void)xTaskNotify(task, NOTIFY_QUEUE, eSetBits);
   if (out_request_id != NULL) *out_request_id = q.id;
   return CTRL_SUBMIT_ACCEPTED;
+}
+
+uint8_t Control_EnabledMask(void) { return enabledMask; }
+
+void Control_LoadEnabled(uint8_t enabled)
+{
+  enabledMask = (uint8_t)(enabled & CONTROL_ALL_CHANNELS);   /* the Control task releases held coils */
+  if (task != NULL) (void)xTaskNotify(task, NOTIFY_QUEUE, eSetBits);
+  if (enabledMask != CONTROL_ALL_CHANNELS)
+    (void)DebugLog_Printf("CTRL: channel enable mask %X from the stored config\r\n", enabledMask);
+}
+
+const char *Control_SetEnabled(uint8_t enabled, CtrlSource source, uint8_t *released)
+{
+  if (released != NULL) *released = 0U;
+  if (enabled > CONTROL_ALL_CHANNELS) return "INVALID";
+  ControlRequest req = { .type = CTRL_SET_ENABLE, .channel_mask = enabled, .duration_s = 0, .source = source };
+  uint32_t id = 0;
+  CtrlSubmitResult s = Control_Submit(&req, &id);
+  if (s != CTRL_SUBMIT_ACCEPTED) return Control_SubmitResultName(s);
+  CtrlOutcome o = { .state = OUT_PENDING };
+  for (unsigned int i = 0; i < 150U; i++) {
+    if (!Control_GetOutcome(id, &o) || o.state != OUT_PENDING) break;
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  if (o.state == OUT_PENDING) return "TIMEOUT";
+  if (o.state != OUT_APPLIED) return o.reason != NULL ? o.reason : Control_OutcomeName(o.state);
+  if (released != NULL) {
+    taskENTER_CRITICAL();
+    if (enableResultId == id) *released = enableResultReleased;
+    taskEXIT_CRITICAL();
+  }
+  return NULL;
 }
 
 const char *Control_OutcomeName(CtrlOutcomeState state)
@@ -563,6 +687,7 @@ const char *Control_SubmitResultName(CtrlSubmitResult result)
     case CTRL_SUBMIT_REJECTED_NO_COIL_SUPPLY: return "NO_COIL_SUPPLY";
     case CTRL_SUBMIT_REJECTED_STATE_UNKNOWN: return "STATE_UNKNOWN";
     case CTRL_SUBMIT_REJECTED_LOCAL_CONTROL: return "LOCAL_CONTROL";
+    case CTRL_SUBMIT_REJECTED_CHANNEL_DISABLED: return "CHANNEL_DISABLED";
     default: return "NOT_READY";
   }
 }

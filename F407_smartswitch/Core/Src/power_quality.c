@@ -198,8 +198,8 @@ void Pq_HalfDone(bool contiguous, uint32_t nowMs)
   ControlSnapshot c;
   Control_GetSnapshot(&c);
   float supply = -1.0f;
-  for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++)
-    if (ws.line_valid[ch] && c.available && c.effective[ch] == EFF_ON && urms[ch] > supply) supply = urms[ch];
+  for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++)   /* enabled lines only (0.14.0), also in the window after a change */
+    if (ws.line_valid[ch] && (c.enabled & (1U << ch)) && c.available && c.effective[ch] == EFF_ON && urms[ch] > supply) supply = urms[ch];
   if (supply >= 0.0f && supply < EDGE_LOW_V) { lastLowMs = nowMs; lowSeen = true; }
   eventsActive = supply >= 0.0f;
   if (!eventsActive) { closeEvent(true); return; }
@@ -246,10 +246,10 @@ static void updateContacts(const int32_t lineDv[ACQ_AC_CHANNELS])
   Control_GetSnapshot(&c);
   bool supplySeen = false;
   for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++)
-    if (ws.line_valid[ch] && lineDv[ch] >= 0 && (float)lineDv[ch] / 10.0f > SUPPLY_V) supplySeen = true;
+    if (ws.line_valid[ch] && (c.enabled & (1U << ch)) && lineDv[ch] >= 0 && (float)lineDv[ch] / 10.0f > SUPPLY_V) supplySeen = true;
   for (unsigned int ch = 0; ch < ACQ_AC_CHANNELS; ch++) {
-    AcqPqContact now = PQ_CONTACT_UNKNOWN;
-    if (ws.line_valid[ch] && lineDv[ch] >= 0 && c.available && c.state_known) {
+    AcqPqContact now = PQ_CONTACT_UNKNOWN;               /* disabled channel: no contact check (0.14.0) */
+    if (ws.line_valid[ch] && (c.enabled & (1U << ch)) && lineDv[ch] >= 0 && c.available && c.state_known) {
       bool live = (float)lineDv[ch] / 10.0f > LIVE_V;
       if (c.effective[ch] == EFF_ON) now = live ? PQ_CONTACT_OK : (supplySeen ? PQ_CONTACT_NO_VOLTAGE : PQ_CONTACT_UNKNOWN);
       else if (c.effective[ch] == EFF_OFF) now = live ? PQ_CONTACT_STUCK_ON : PQ_CONTACT_OK;

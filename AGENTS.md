@@ -72,4 +72,8 @@ Remote link to the cabinet RPi (`remote_link.c`, 0.9.0): the board is a TCP clie
 use `SRC_REMOTE` through `Control_Submit` (button mode refuses them). Its shared key lives in the
 board config on flash chip 1: never print or log it. CCM RAM is nearly full (~1.7 KB free).
 
+Channel enable (0.14.0, `docs/phase2-control.md`): `Control_EnabledMask()` is the only source of
+which outputs are fitted; every user of channel data (Acquisition, PQ, surge, OLED, web, remote) must
+skip disabled channels, and a disabled channel's coil is always released (I2 (d)/(e)).
+
 For the temporary USART6 command interface, read docs/serial-protocol.md. SET can actuate relays; checksum is not authentication.

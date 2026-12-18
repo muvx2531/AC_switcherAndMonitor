@@ -21,6 +21,7 @@ Body begins with a two-hex-digit caller-selected sequence, followed by a comma:
 | `02,SET,5` | Set the four output latch bits to hex `5` (IO3..IO0 = 0101) |
 | `03,WDTTEST` | Watchdog test: the default task stops its heartbeat, the Supervisor stops kicking after 2 s and the STWD100 resets the board ~1.6 s later (with jumper DIS_WDT fitted it only logs). Relays keep their state. Reply `03,WDTTEST,STARTED` |
 | `03,CLRSAFE` | Clear the boot-loop reset counter (safe mode, Phase 4); reply `03,CLRSAFE,OK`, effective at the next reset |
+| `04,CHEN` / `04,CHEN,3` | Channel enable mask (0.14.0, `docs/phase2-control.md`). `CHEN` reads it: reply `04,CHEN,F` (hex, bit 0 = CH1). `CHEN,<hex 0-F>` sets it at once: channels being disabled get their coil released first (latch LOW = load ON), then the mask is stored on flash and logged (event `CHANNELS`, source SERIAL). Reply `04,CHEN,<mask>,<released>` (released = coils switched back to load ON). Errors `ERR,INVALID`, `ERR,LOCAL_CONTROL`, `ERR,STATE_UNKNOWN`, `ERR,STORAGE` (flash not writable: nothing changed), `ERR,I2C`, `ERR,BUSY`, `ERR,TIMEOUT` |
 | `03,CLRSURGE,51EF` | Clear every surge counter and the MOV wear (`board_wear` back to OK), 0.13.2, D5 revised. The argument is the last 4 hex digits of the board MAC (`02:56:7A:73:51:EF` -> `51EF`). Logs event `SURGE_CLEAR` and writes a checkpoint at once. Reply `03,CLRSURGE,OK`, `ERR,MAC` (wrong board / network not started) or `ERR,STORAGE` (surge partition not READY). **Serial only**: no web or remote equivalent |
 
 Examples on wire (`\r\n` follows each line):
@@ -43,7 +44,8 @@ LOW. State is **not saved across PCA9536 power loss**.
 
 Errors use `SS,ERR,CHECKSUM`, `SS,ERR,COMMAND`, `SS,ERR,I2C,<number>` (read-back
 failed) or `SS,ERR,<reason>` from Control: `NO_COIL_SUPPLY` (power-cycle requested without
-24 V; since 0.13.0 an OFF without 24 V is accepted and acts when 24 V returns), `STATE_UNKNOWN`, `DIRECTION`, `BUSY`, `NOT_READY`, `I2C`, `FAILED`, `UNKNOWN`.
+24 V; since 0.13.0 an OFF without 24 V is accepted and acts when 24 V returns), `STATE_UNKNOWN`, `DIRECTION`, `BUSY`, `NOT_READY`, `I2C`, `FAILED`, `UNKNOWN`,
+`CHANNEL_DISABLED` (0.14.0: `SET` with a bit set on a disabled channel; the ON part goes only to enabled channels).
 A rejected OFF part leaves the ON part unsent. An I2C failure can leave physical state uncertain.
 Malformed framing with no usable sequence/checksum is silently discarded.
 There is no replay/duplicate suppression; GET and whole-pattern SET are

@@ -16,6 +16,35 @@ Branch `feature/phase2-control`. Design: `docs/architecture/tasks/control.md`.
 | Debug hooks | `main.c` | `relayPatternRequest` / `relay3TestRequest` removed (they wrote the PCA directly) |
 | Web | `web_server.c`, `web_auth.c`, `web/index.html` | Sign-in, relay commands, outcomes, `control` in `/api/status`. See `docs/web-status-api.md` |
 
+## Channel enable (0.14.0)
+
+Boards may be built with only some outputs fitted (no relay and no AMC3330 on the others: floating
+ADC inputs read 47-64 V as VALID). `StConfig.ch_enabled` (flash config byte `dis`, 0 = all enabled,
+so older configs and a missing/corrupt config mean all enabled) is loaded after `Storage_Init` with
+`Control_LoadEnabled`. `Control_EnabledMask()` is read by Acquisition (state `DISABLED`, no
+reference line, no surge watch, DIAG reads OK), power quality (no supply/contact use), the OLED
+(`n:--`) and the web/remote/serial adapters.
+
+- Relay commands with a disabled channel: `Control_Submit` returns `CHANNEL_DISABLED`; one already
+  queued gets outcome `REJECTED` / `CHANNEL_DISABLED`. Serial `SET` sends ON only to enabled channels.
+- `Control_SetEnabled(mask, source)` queues `CTRL_SET_ENABLE`: the task cancels power-cycles and writes
+  latch LOW on channels being disabled (I2 (d)), then switches the mask, queues it to Storage
+  (`Storage_SetChannelMask`, retried each loop if the queue is full) and logs `ST_EV_CHANNELS`.
+  Refused without a writable config (`STORAGE`), with the state unknown while disabling, in button
+  control mode, or when the release write fails (`I2C`, the load is brought back ON by the retry).
+- Every loop `enforceDisabled` releases a disabled channel whose latch is HIGH (I2 (e), at most once a
+  second; logged as `CHANNELS` with a = b, source SYSTEM).
+- Safe mode never loads the stored config: all channels enabled.
+- Adapters: web `POST /api/channels` (password), remote `channels` message, serial `CHEN`.
+
+Bench test 2026-12-18 (board 02:4F:17:DE:D0:8B, CH3/CH4 fitted only, 70 W fan, FOTA 0.13.2 -> 0.14.0
+COMMITTED): default mask 15 kept the old behaviour (CH1 70.4 V / CH2 50.4 V VALID, ref CH1,
+P 23.1 W / S 39.8 VA). `POST /api/channels` mask 12: `released_mask` 0, config seq 12 -> 13,
+CH1/CH2 `DISABLED`, ref CH3, P 66.8 W / S 130.4 VA, CT unchanged (567 mA), contact UNKNOWN on CH1/CH2,
+surge lines 12, event 19 (15 -> 12, WEB). `SET_ON` CH1 -> 409 `CHANNEL_DISABLED`; same mask again ->
+200, no event. Unauthenticated POST -> 401. Web UI checked by the owner in a browser. Not tested on
+hardware: disabling a channel that is OFF (coil release), mask kept across a reboot, RPi `channels`.
+
 ## Web sign-in (bench version)
 
 - One shared password for every board, from the untracked `Core/Inc/web_secrets.h`

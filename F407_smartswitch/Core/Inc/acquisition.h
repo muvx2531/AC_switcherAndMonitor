@@ -46,6 +46,7 @@ typedef enum {
   ACQ_DIAG_FAIL,     /* AMC3330 DIAG low or fail-safe output */
   ACQ_RAIL_OFF,      /* +3.3V_AMC rail is off */
   ACQ_NOT_FITTED,    /* sensor not populated on this board */
+  ACQ_DISABLED,      /* channel disabled in the board config (0.14.0): data ignored */
 } AcqValidity;
 
 typedef struct {
@@ -57,7 +58,7 @@ typedef struct {
 
 /* AC power quality (docs/ac-quality.md). Indicative values, not IEC 61000-4-30 class A.
  * The CT is on the board feed, so current and power are the total of all four outputs;
- * voltage comes from a "reference" line (first line VALID and > 50 V). */
+ * voltage comes from a "reference" line (first enabled line VALID and > 50 V). */
 #define ACQ_PQ_HARMONICS 25U          /* harmonics 1..25 computed; 2..25 published */
 #define ACQ_NOMINAL_V    230.0f
 #ifndef ACQ_CT_PHASE_DEG
@@ -141,7 +142,7 @@ const char *Acquisition_ContactName(AcqPqContact c);
 /* Bench self-test of the surge detector (serial SURGETEST); false if the detector is off. */
 bool Acquisition_SurgeSelfTest(void);
 /* AMC3330 DIAG pins, debounced (0.13.2): polled every 10 ms, 3 lows in a row = fault, 10 highs in a
- * row = OK again. Bit ch = 1: OK. */
+ * row = OK again. Bit ch = 1: OK. A disabled channel (0.14.0) always reads OK (no alarm). */
 uint8_t Acquisition_DiagMask(void);
 /* glitch: low runs of 1-2 polls that did not confirm a fault; edges: EXTI falling edges (also
  * catches pulses between polls). Both count since boot. */

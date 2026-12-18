@@ -59,6 +59,7 @@ Since 0.13.0 the relay state is retained through power loss (decision S8-1):
 | Method / path | Body | Response | Errors |
 |---|---|---|---|
 | `POST /api/relay` | `{type: SET_ON\|SET_OFF\|POWER_CYCLE\|CANCEL_CYCLE, channel_mask, duration_s, password?}` | `{request_id}` | 403 bad password, 409 `{reason: NO_COIL_SUPPLY|STATE_UNKNOWN|LOCAL_CONTROL}` (LOCAL_CONTROL: button control mode active on the board)\|STATE_UNKNOWN}`, 400 `INVALID`, 503 queue busy |
+| `POST /api/channels` | `{enabled_mask: 0..15, password}` (0.14.0) | `{enabled_mask, released_mask}` after Control applied it: disabled channels get their coil released first (load ON), then the mask is stored and logged (event 19) | 403 password, 429, 400 `INVALID`, 409 `{reason: LOCAL_CONTROL\|STATE_UNKNOWN\|I2C}`, 503 `{reason: STORAGE\|BUSY\|NOT_READY\|TIMEOUT}` |
 | `GET /api/relay/outcome?id=` | — | `{state: PENDING\|APPLIED\|FAILED\|SUPERSEDED\|UNKNOWN}` | 404 expired |
 | `POST /api/remote` | `{enabled, ip_first, ip_last, port, fixed_ip, interval_s, min_gap_s, max_per_min, key?, clear_key?, password}` | `{}`; remote link settings (0.9.0, `docs/remote-link-protocol.md`). `key` empty or absent keeps the current key; the key is never returned | 403, 400 out of range, 503 storage not ready |
 | `POST /api/network` | `{mode: dhcp\|static, ip, mask, gw, dns, password}` | `{}` then the board switches | 403, 400 invalid |
@@ -74,6 +75,15 @@ the fallback for recovery.
 Firmware update steps shown on the page: Upload → Verify (size, CRC, signature) → Ready →
 Reboot → Boot check → Committed (or rolled back by the bootloader). Relay states are kept
 across the reboot (invariants I1–I4).
+
+Since 0.14.0 (channel enable, boards built with only some relays/AMC3330 fitted):
+- `channels: {enabled_mask, enabled: [bool x4]}` and `control.enabled_mask` (bit 0 = CH1, default 15).
+  `storage.config.ch_enabled` is the stored value (same after the change is written).
+- A disabled channel: `acq.ac[n].state` = `DISABLED` (`v_x10`/`rms_raw` null), `amc_diag[n]` = 1,
+  `pq.contact[n]` = `UNKNOWN`; it is never the power reference line (`pq.ref_line`), never a surge
+  line and its coil is kept released. `POST /api/relay` on it: 409 `{reason: CHANNEL_DISABLED}`.
+- Event 19 `CHANNELS`: a = old mask, b = new mask, c = source | released mask << 8 (a = b: the board
+  released the coil of a disabled channel by itself, e.g. at boot).
 
 Since 0.9.0 `/api/status` also carries `remote` (link state, counters and settings, never the key) and
 `time {valid, unix}` (wall clock once the RPi set it).
