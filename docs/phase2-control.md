@@ -37,6 +37,14 @@ reference line, no surge watch, DIAG reads OK), power quality (no supply/contact
 - Safe mode never loads the stored config: all channels enabled.
 - Adapters: web `POST /api/channels` (password), remote `channels` message, serial `CHEN`.
 
+Bench test 2026-12-18 (board 02:4F:17:DE:D0:8B, CH3/CH4 fitted only, 70 W fan, FOTA 0.13.2 -> 0.14.0
+COMMITTED): default mask 15 kept the old behaviour (CH1 70.4 V / CH2 50.4 V VALID, ref CH1,
+P 23.1 W / S 39.8 VA). `POST /api/channels` mask 12: `released_mask` 0, config seq 12 -> 13,
+CH1/CH2 `DISABLED`, ref CH3, P 66.8 W / S 130.4 VA, CT unchanged (567 mA), contact UNKNOWN on CH1/CH2,
+surge lines 12, event 19 (15 -> 12, WEB). `SET_ON` CH1 -> 409 `CHANNEL_DISABLED`; same mask again ->
+200, no event. Unauthenticated POST -> 401. Web UI checked by the owner in a browser. Not tested on
+hardware: disabling a channel that is OFF (coil release), mask kept across a reboot, RPi `channels`.
+
 ## Web sign-in (bench version)
 
 - One shared password for every board, from the untracked `Core/Inc/web_secrets.h`
