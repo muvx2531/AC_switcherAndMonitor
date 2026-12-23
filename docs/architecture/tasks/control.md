@@ -192,3 +192,21 @@ jumper removed. Read on 2026-12-13 13:20 / 17:20 and 2026-12-14 09:24 (uptime 13
 
 Notes: debug log dropped 192 lines (UART queue full, harmless), `i2c_recoveries` 1. Before the soak the owner
 cut 24 V + battery with CH1 OFF: CH1 came back OFF from BKP9R (RELAY_RESTORE). **PASS.**
+
+## Soak 0.14.0 (bench board 02:A2:C0:99:BD:88, CH3/CH4 fitted, mask 12)
+Release image (git 708e6ab); soak from 2026-12-22 14:30 with CH3 OFF, CH4 ON, no load, AC 230 V, DIS_WDT
+jumper and ST-LINK removed. Read on 2026-12-23 14:31 (uptime 86,766 s, 24.1 h). No PC logger: judged from
+the board's own counters and event log.
+
+| check | result |
+|---|---|
+| reset | none: uptime continuous, `reset_count` 0, no new event since seq 186 (before the soak) |
+| watchdog | phase `run`, `lost` null, max gap 222 ms (same as at the start), no WATCHDOG event |
+| heap_min | 11,280 B, unchanged from the start (no Pi connected) |
+| relay | ok, err 0, glitches 0, CH3 stayed OFF, CH4 stayed ON; mask 12 kept, CH1/CH2 `DISABLED` |
+| storage | READY, write errors 0, dropped 0; surge storage READY |
+| AMC3330 | DIAG high, glitch 0; surge total 0, board_wear OK |
+| CT | 0 mA with no load; energy unchanged (1,096 mWh) |
+
+Notes: debug log dropped 114 lines, `dma_xfer_err` 9 (debug UART only). **PASS.** Not covered: relay
+switching during the soak, a Pi connected, a real load, and all four channels enabled as in the cabinets.
